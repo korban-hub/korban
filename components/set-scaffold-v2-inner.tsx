@@ -1107,11 +1107,35 @@ export default function SetScaffoldV2Inner() {
    * scaffold follows, and any level whose wall moves away from it needs its
    * own run - which is the thing that previously had to be drawn by hand.
    */
+  /**
+   * The key level's other outlines.
+   *
+   * A breezeway cuts a ground floor into separate buildings that are one
+   * level. The largest is the outline the page has always worked from; each
+   * of the others is the same level standing somewhere else, and is set out
+   * by the same engine as a run of legs of its own, to the same height.
+   */
+  const keyPortions = useMemo(() => {
+    if (!tracedApplies) return [];
+    const rows = elevation?.overlayGeometry?.fullOverlayRows ?? [];
+    const key = rows.find(r => r.isKeyFloor && r.portionOf == null) ?? rows.find(r => r.portionOf == null);
+    if (!key) return [];
+    return rows
+      .filter(r => r.portionOf === key.id && (r.points?.length ?? 0) >= 3)
+      /* In the building's shared position, the same as the outline it sits beside. */
+      .map(r => ({ id: r.id, points: ((r.alignedPoints?.length ? r.alignedPoints : r.points) as PlanPoint[]).filter(isFinitePoint) }))
+      .filter(r => r.points.length >= 3);
+  }, [elevation, tracedApplies]);
+  const keyPortionIds = useMemo(() => new Set(keyPortions.map(p => p.id)), [keyPortions]);
+
   const levelOutlines = useMemo(() => {
     if (!tracedApplies) return [];
     const rows = elevation?.overlayGeometry?.fullOverlayRows ?? [];
     return rows
-      .filter(r => (r.points?.length ?? 0) >= 3)
+      /* The key level's extra portions are set out as runs of their own,
+         below - not measured against the key line as if they were a floor
+         above it. */
+      .filter(r => (r.points?.length ?? 0) >= 3 && !keyPortionIds.has(r.id))
       .map(r => ({
         id: String(r.id),
         name: r.level || "Level",
@@ -1120,7 +1144,7 @@ export default function SetScaffoldV2Inner() {
         points: r.points as PlanPoint[],
       }))
       .sort((a, b) => Number(b.isKey) - Number(a.isKey));
-  }, [elevation, tracedApplies]);
+  }, [elevation, tracedApplies, keyPortionIds]);
 
   /**
    * Walls that only exist on a level other than the key one.
@@ -1221,6 +1245,7 @@ export default function SetScaffoldV2Inner() {
      */
     const pts = [
       ...outline.filter(isFinitePoint),
+      ...keyPortions.flatMap(part => part.points),
       ...drawnRuns.flatMap(run => [run.a, run.b]).filter(isFinitePoint),
     ];
     if (pts.length < 2) return { x: 0, y: 0, w: 1200, h: 720 };
@@ -1230,7 +1255,7 @@ export default function SetScaffoldV2Inner() {
     const maxY = pts.reduce((m, p) => p.y > m ? p.y : m, -Infinity);
     const pad = effPuf * 10;
     return { x: minX - pad, y: minY - pad, w: (maxX - minX) + pad * 2, h: (maxY - minY) + pad * 2 };
-  }, [outline, drawnRuns, effPuf]);
+  }, [outline, keyPortions, drawnRuns, effPuf]);
 
   /**
    * Which side of the traced line the scaffold stands on. Exterior pushes the
@@ -1347,7 +1372,7 @@ export default function SetScaffoldV2Inner() {
   // The set-out: every leg, bay and gap on the traced plan, from the engine.
   const tracedSegmentLegs = useMemo<SegmentLegs[]>(() => {
     if (!scaleOk || !outline.length || effPuf <= 0 || bayLengthFt <= 0) return [];
-    return setOut(outline, {
+    const main = setOut(outline, {
       puf: effPuf,
       frameWidthFt: scaffoldWidthFt,
       bayFt: bayLengthFt,
@@ -1358,7 +1383,21 @@ export default function SetScaffoldV2Inner() {
       curveBayFt,
       curveSides,
     });
-  }, [outline, scaffoldWidthFt, bayLengthFt, scaleOk, effPuf, interiorWalls, legStandoffFt, turnaroundBays, curveBayFt, curveSides]);
+    /* Each further portion of the level, all the way round, after the main
+       outline so the main outline's legs keep the numbers they had. The
+       per-wall choices (interior walls, curved sides) belong to the main
+       outline's walls and are not carried over. */
+    const rest = keyPortions.flatMap(part => setOut(part.points, {
+      puf: effPuf,
+      frameWidthFt: scaffoldWidthFt,
+      bayFt: bayLengthFt,
+      standoffFt: legStandoffFt,
+      standardBays: [...STANDARD_BAY_LENGTHS],
+      turnaround: turnaroundBays,
+      curveBayFt,
+    }));
+    return [...main, ...rest];
+  }, [outline, keyPortions, scaffoldWidthFt, bayLengthFt, scaleOk, effPuf, interiorWalls, legStandoffFt, turnaroundBays, curveBayFt, curveSides]);
 
   /*
    * Strokes that meet are one scaffold turning a corner, and it is set out by
@@ -1532,6 +1571,7 @@ export default function SetScaffoldV2Inner() {
     };
     const walls = [
       ...(outline.length >= 3 ? outline.map((p, i) => ({ a: p, b: outline[(i + 1) % outline.length], heightFt: elevation?.wallHeight ?? 0 })) : []),
+      ...keyPortions.flatMap(part => part.points.map((p, i) => ({ a: p, b: part.points[(i + 1) % part.points.length], heightFt: elevation?.wallHeight ?? 0 }))),
       ...drawnRuns.map(r => ({ a: r.a, b: r.b, heightFt: r.heightFt })),
     ];
     return buildScaffoldModel({
@@ -1540,7 +1580,7 @@ export default function SetScaffoldV2Inner() {
       tunnelBays: modelTunnelBays,
       canopy: { widthFt: CANOPY.widthFt, planksPerBay: CANOPY.planksPerBay },
     });
-  }, [scaleOk, effPuf, allSegmentLegs, deletedLegKeys, legOffsets, strokeSetOut, drawnRuns, elevation, workerReachHeight, screwJackMaxExtensionIn, frameTall, overriddenFC, outline, scaffoldWidthFt, ppb, hatchBays, nettingOn, nettingAddedHeightFt, tunnelBayKeys]);
+  }, [scaleOk, effPuf, allSegmentLegs, deletedLegKeys, legOffsets, strokeSetOut, drawnRuns, elevation, workerReachHeight, screwJackMaxExtensionIn, frameTall, overriddenFC, outline, keyPortions, scaffoldWidthFt, ppb, hatchBays, nettingOn, nettingAddedHeightFt, tunnelBayKeys]);
 
   // A leg counts as "broken free" from the parallel track once its stored
   // offset has a perpendicular (off-wall) component beyond the same

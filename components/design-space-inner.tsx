@@ -24,7 +24,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as R
 import { KorbanButton, KorbanHeader, type KorbanMenuLink } from "@/components/korban";
 import { getBackendSettings } from "@/lib/backendStore";
 import { loadPlanSheet, savePlanPage, savePlanSheet, clearPlanSheet } from "@/lib/planStore";
-import { parseFeetInches } from "@/lib/projectStore";
+import { createProject, getActiveElevation, parseFeetInches, saveActiveElevation, setEstimateDepth } from "@/lib/projectStore";
 import type { PlanPoint } from "@/lib/scaffoldSetOut";
 import { BLOCK_GROUPS, BLOCK_UNITS_PER_FOOT, DESIGN_BLOCKS, blockById, type DesignBlock } from "@/lib/designBlocks";
 import {
@@ -40,6 +40,7 @@ import {
   feetInches,
   lastDraftId,
   laySheet,
+  layoutFromDraft,
   legKey,
   listDrafts,
   newDraft,
@@ -105,8 +106,8 @@ function scaleName(puf: number, isPdf: boolean, typed: string): string {
 
 const TOOLS: { id: Tool; name: string; tip: string; icon: React.ReactNode }[] = [
   { id: "select", name: "Select", tip: "Pick a run", icon: <path d="M5 3l10 7-4.5 1 2.5 5-2 1-2.5-5L5 15z" /> },
-  { id: "run", name: "Run", tip: "Drag along a wall", icon: <path d="M3 14L17 6" strokeWidth="3" strokeLinecap="round" /> },
-  { id: "points", name: "Points", tip: "Click corner to corner", icon: <><path d="M3 15L8 6l5 6 4-8" /><circle cx="3" cy="15" r="1.4" fill="currentColor" /><circle cx="8" cy="6" r="1.4" fill="currentColor" /><circle cx="13" cy="12" r="1.4" fill="currentColor" /><circle cx="17" cy="4" r="1.4" fill="currentColor" /></> },
+  { id: "run", name: "Run \u00b7 highlight", tip: "Drag along a wall", icon: <path d="M3 14L17 6" strokeWidth="3" strokeLinecap="round" /> },
+  { id: "points", name: "Run \u00b7 pick points", tip: "Click corner to corner, Enter to finish", icon: <><path d="M3 15L8 6l5 6 4-8" /><circle cx="3" cy="15" r="1.4" fill="currentColor" /><circle cx="8" cy="6" r="1.4" fill="currentColor" /><circle cx="13" cy="12" r="1.4" fill="currentColor" /><circle cx="17" cy="4" r="1.4" fill="currentColor" /></> },
   { id: "edit", name: "Edit Bay", tip: "Move, remove or re-count a leg", icon: <path d="M3 6v8M10 6v8M17 6v8M3 10h14" /> },
   { id: "measure", name: "Measure", tip: "Distance between two points", icon: <path d="M3 14l11-11 3 3L6 17z M7 10l1.5 1.5M10 7l1.5 1.5" /> },
 ];
@@ -172,7 +173,11 @@ export default function DesignSpaceInner() {
   const itemDrag = useRef<{ kind: "block" | "mark"; id: string; start: PlanPoint; block?: PlacedBlock; mark?: DesignMark } | null>(null);
   const [noteAt, setNoteAt] = useState<{ pt: PlanPoint; text: string } | null>(null);
   const notePending = useRef<PlanPoint | null>(null);
-  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set([BLOCK_GROUPS[0]]));
+  /** Which family of blocks the palette is showing. One at a time, as tabs. */
+  const [blockTab, setBlockTab] = useState<string>(BLOCK_GROUPS[0]);
+  /* Where the cursor is, in feet. Written straight to the status bar rather
+     than kept in state, so moving the mouse does not redraw the sheet. */
+  const coordRef = useRef<HTMLSpanElement>(null);
   const [sheetSize, setSheetSize] = useState<SheetSize>("letter");
   const [company, setCompany] = useState("");
   // A label the way a drafting program gives one: small, plain, beside the thing. One of them,
@@ -199,6 +204,30 @@ export default function DesignSpaceInner() {
   const sheet: DesignSheet = useMemo(() => draft?.sheets[String(pageNo)] ?? emptySheet(), [draft, pageNo]);
   const puf = sheet.puf ?? 0;
   const laid: LaidRun[] = useMemo(() => laySheet(sheet, rules), [sheet, rules]);
+
+  /**
+   * Makes a Quick Bid job out of what is drawn.
+   *
+   * A new job every time - a draft sent twice is two jobs, because the draft
+   * is not tied to either. The job opens on Quick Bid with the layout in
+   * place of typed sides.
+   */
+  function sendToQuickBid() {
+    const layout = draft ? layoutFromDraft(draft, rules) : null;
+    if (!layout) { window.alert("Nothing counted yet. Set the scale, draw a run and give it a height."); return; }
+    const name = layout.name || "Design Space layout";
+    if (!window.confirm(`Make a Quick Bid job "${name}" from this layout?\n\n${layout.frames} frames, ${layout.planks} planks, ${layout.runs.length} run${layout.runs.length === 1 ? "" : "s"}.\nThe draft stays in Design Space.`)) return;
+    /* The widest run and the longest bay speak for the job where one figure is wanted. */
+    const byLength = [...layout.runs].sort((a, b) => b.lengthFt - a.lengthFt)[0];
+    createProject(name);
+    setEstimateDepth("quick-bid");
+    const elevation = getActiveElevation();
+    saveActiveElevation({
+      ...elevation,
+      quickBid: { layout, widthFt: byLength.widthFt, bayFt: byLength.bayFt, widthOverridden: true, structure: "building" },
+    });
+    window.location.href = "/takeoff-workspace-advanced";
+  }
   const count = useMemo(() => countSheet(laid), [laid]);
 
   // ---- Drafts ----------------------------------------------------------
@@ -547,6 +576,11 @@ export default function DesignSpaceInner() {
   function onMove(e: ReactMouseEvent<HTMLDivElement>) {
     const pt = sheetPoint(e);
     if (!pt) return;
+    if (coordRef.current) {
+      coordRef.current.textContent = puf > 0
+        ? `X ${(pt.x / puf).toFixed(1)}'  Y ${(pt.y / puf).toFixed(1)}'`
+        : `X ${Math.round(pt.x)}  Y ${Math.round(pt.y)}`;
+    }
     if (tool === "run" && dragFrom) { setDragTo(runPoint(pt, dragFrom)); return; }
     if (isMarkTool(tool) && dragFrom) {
       // A line and a dimension hold square, like everything else drawn by hand. A box takes the corner as given.
@@ -634,8 +668,8 @@ export default function DesignSpaceInner() {
   // ---- What the status line says ---------------------------------------
   const status = !viewerUrl || !(puf > 0) && tool !== "scale" ? ""
     : tool === "scale" ? (scalePts.length < 2 ? `Scale \u2014 pick point ${scalePts.length + 1} of a distance you know.` : "Scale \u2014 type the distance, then Lock.")
-    : tool === "run" ? "Run \u2014 press at one end of a wall, drag, release."
-    : tool === "points" ? (chain.length === 0 ? "Points \u2014 click the first corner." : "Points \u2014 click each corner. Enter or double-click to finish.")
+    : tool === "run" ? "Run \u00b7 highlight \u2014 press at one end of a wall, drag, release."
+    : tool === "points" ? (chain.length === 0 ? "Run \u00b7 pick points \u2014 click the first corner." : "Run \u00b7 pick points \u2014 next corner. Enter or double-click to finish, Esc to cancel.")
     : tool === "edit" ? "Edit Bay \u2014 pick a leg. Drag to slide it along its run."
     : tool === "measure" ? (measureFrom ? "Measure \u2014 second point." : "Measure \u2014 first point.")
     : tool === "block" ? `${blockById(armedBlock ?? "")?.name ?? "Block"} \u2014 click the sheet to place it. Esc when done.`
@@ -646,6 +680,22 @@ export default function DesignSpaceInner() {
     : tool === "dim" ? "Dimension \u2014 press at one end, drag to the other."
     : "";
   const armed = tool !== "select";
+  /* The status bar: what is in hand, and what it is waiting for. */
+  const [statusName, statusHint] = status
+    ? status.split(" \u2014 ")
+    : [tool === "select" ? "Select" : "", !viewerUrl ? "Upload a plan to begin." : !(puf > 0) ? "Set the scale before drawing." : "Pick a run, block or mark. Drag to move it."];
+  /** The length and bearing of the line being drawn, read at the cursor. */
+  const liveLine = (() => {
+    if (!(puf > 0)) return null;
+    const from = tool === "run" ? dragFrom : tool === "points" ? chain[chain.length - 1] ?? null : null;
+    const to = tool === "run" ? dragTo : tool === "points" ? hover : null;
+    if (!from || !to) return null;
+    const dx = to.x - from.x, dy = to.y - from.y;
+    if (Math.hypot(dx, dy) < 1) return null;
+    // Bearing the way a drawing reads it: 0 to the right, turning counter-clockwise.
+    const angle = ((Math.atan2(-dy, dx) * 180) / Math.PI + 360) % 360;
+    return { at: to, text: `${(Math.hypot(dx, dy) / puf).toFixed(1)}' < ${angle.toFixed(0)}\u00b0` };
+  })();
 
   if (!ready || !draft) {
     return <main className="flex h-screen items-center justify-center bg-[#080604]"><p className="text-xs text-zinc-600">Loading Design Space&hellip;</p></main>;
@@ -669,10 +719,10 @@ export default function DesignSpaceInner() {
     return { x: x0 - pad, y: y0 - pad, w: x1 - x0 + pad * 2, h: y1 - y0 + pad * 2 };
   })();
   // The toolbar and panel styles the Takeoff Workspace uses, so the two pages read as one program.
-  const barButton = "rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[10px] font-bold text-zinc-300 transition hover:border-white/30 hover:text-white";
+  const barButton = "rounded-[2px] border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-[10px] font-bold text-zinc-300 transition hover:border-white/30 hover:text-white";
   const stepButton = "rounded border border-zinc-800 w-6 h-6 text-zinc-400 hover:text-white disabled:opacity-30 text-xs";
-  const smallButton = "rounded-lg border border-zinc-700 px-2 py-1.5 text-[9px] font-bold text-zinc-500 transition hover:border-orange-500/40 hover:text-orange-300";
-  const fieldClass = "rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[10px] font-mono text-orange-300 outline-none focus:border-orange-500/50";
+  const smallButton = "rounded-[2px] border border-zinc-700 px-2 py-1.5 text-[9px] font-bold text-zinc-500 transition hover:border-orange-500/40 hover:text-orange-300";
+  const fieldClass = "rounded-[2px] border border-zinc-800 bg-zinc-900 px-2 py-1 text-[10px] font-mono text-orange-300 outline-none focus:border-orange-500/50";
 
   return (
     <main className="korban-root flex h-screen flex-col overflow-hidden bg-[#080604] text-white">
@@ -706,6 +756,30 @@ export default function DesignSpaceInner() {
             </select>
             <KorbanButton variant="ghost" onClick={printSheet} title="Print what is drawn on this sheet, in the Korban title block">Print</KorbanButton>
             <KorbanButton variant="ghost" onClick={printSheet} title="Opens the same dialog - choose Save as PDF as the printer">PDF</KorbanButton>
+            {/*
+              * Out of Design Space, into a bid.
+              *
+              * A draft is not a job. This is the one door between the two:
+              * the runs as counted here - frames and planks - become a new
+              * Quick Bid job, which does the arithmetic that follows from
+              * them and leads on to the estimate and the proposal. The draft
+              * stays here, untouched and unlinked.
+              */}
+            <KorbanButton
+              onClick={sendToQuickBid}
+              title="Make a Quick Bid job from this layout's frames and planks"
+            >
+              Send to Quick Bid
+            </KorbanButton>
+            {/* Starting clean is one click, not something found inside a list.
+                The draft on screen is already saved and stays under Drafts. */}
+            <KorbanButton
+              variant="ghost"
+              onClick={() => { const fresh = newDraft(); saveDraft(fresh); setDrafts(listDrafts()); setDraftsOpen(false); void openDraft(fresh); }}
+              title="Start a blank draft. The one on screen stays saved under Drafts."
+            >
+              + New
+            </KorbanButton>
             <div className="relative">
               <KorbanButton variant="ghost" onClick={() => setDraftsOpen((o) => !o)}>Drafts ({drafts.length})</KorbanButton>
               {draftsOpen && (
@@ -746,65 +820,73 @@ export default function DesignSpaceInner() {
 
       <div className="flex flex-1 overflow-hidden">
         {/* ---- Left panel: the drafting tools --------------------------- */}
-        <aside className="flex w-[140px] flex-shrink-0 flex-col border-r border-zinc-900 bg-[#080604]">
-          <div className="border-b border-zinc-900 px-3 py-2.5">
-            <p className="text-[9px] font-bold uppercase tracking-[0.2em] text-zinc-500">Tools</p>
-          </div>
+        {/*
+          * A drafting panel, not a menu.
+          *
+          * Tools are square keys in a grid, named on hover and in the status
+          * bar under the sheet, the way a CAD program lays them out. Nothing
+          * here is a pill and nothing carries a sentence. What each tool does
+          * has not changed.
+          */}
+        <aside className="flex w-[178px] flex-shrink-0 flex-col border-r border-zinc-800 bg-[#0a0908]">
           <div className="flex-1 overflow-y-auto">
-            <div className="space-y-1.5 px-2 py-2">
-              {[...TOOLS, ...MARK_TOOLS].map((t, i) => (
-                <div key={t.id}>
-                  {i === TOOLS.length && <p className="px-1 pb-1.5 pt-2 text-[9px] font-bold uppercase tracking-[0.2em] text-zinc-500">Markup</p>}
-                  <button
-                    onClick={() => pickTool(t.id)} aria-label={t.name} {...tipFor(t.tip)}
-                    className={`flex w-full items-center gap-2 rounded-lg border px-2.5 py-1.5 text-left text-[10px] font-bold transition ${
-                      tool === t.id ? "border-orange-500 bg-orange-500/20 text-orange-300" : "border-zinc-700 text-zinc-400 hover:border-orange-500/40"}`}
-                  >
-                    <svg viewBox="0 0 20 20" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.5" className="flex-shrink-0">{t.icon}</svg>
-                    {t.name}
-                  </button>
+            {([["Draw", TOOLS], ["Markup", MARK_TOOLS]] as const).map(([title, set]) => (
+              <div key={title}>
+                <div className="border-y border-zinc-800 bg-zinc-900/70 px-2.5 py-1">
+                  <p className="font-mono text-[9px] uppercase tracking-[0.2em] text-zinc-500">{title}</p>
                 </div>
-              ))}
-            </div>
+                <div className="grid grid-cols-5 gap-[3px] p-2">
+                  {set.map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => pickTool(t.id)} aria-label={t.name} aria-pressed={tool === t.id} {...tipFor(`${t.name} \u2014 ${t.tip}`)}
+                      className={`flex aspect-square items-center justify-center rounded-[2px] border transition ${
+                        tool === t.id ? "border-orange-500 bg-orange-500 text-black" : "border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-500 hover:text-white"}`}
+                    >
+                      <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.4">{t.icon}</svg>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
 
             {/* The company's own drafting blocks. Click one and click the sheet, or drag it on. */}
-            <div className="border-t border-zinc-900 px-3 py-2.5">
-              <p className="text-[9px] font-bold uppercase tracking-[0.2em] text-zinc-500">Blocks</p>
+            <div className="flex items-center justify-between border-y border-zinc-800 bg-zinc-900/70 px-2.5 py-1">
+              <p className="font-mono text-[9px] uppercase tracking-[0.2em] text-zinc-500">Blocks</p>
+              <p className="font-mono text-[9px] text-zinc-600">{DESIGN_BLOCKS.length}</p>
             </div>
-            <div className="space-y-1 px-2 pb-3">
-              {BLOCK_GROUPS.map((group) => {
-                const blocks = DESIGN_BLOCKS.filter((block) => block.group === group);
-                const open = openGroups.has(group);
-                return (
-                  <div key={group} className="rounded-lg border border-zinc-800 bg-black">
+            <div className="p-2">
+              <div className="mb-[3px] grid grid-cols-5 gap-[3px]">
+                {BLOCK_GROUPS.map((group) => {
+                  const short = ({ "Ties + Clamps": "Ties", "Heads + Bases": "Heads", "Frames": "Frms", "Brackets + Posts": "Brkt" } as Record<string, string>)[group] ?? group.split(" ")[0];
+                  return (
                     <button
-                      onClick={() => setOpenGroups((prev) => { const next = new Set(prev); if (next.has(group)) next.delete(group); else next.add(group); return next; })}
-                      className="flex w-full items-center justify-between px-2 py-1.5 text-left text-[9px] font-bold text-zinc-300 hover:text-white"
+                      key={group} onClick={() => setBlockTab(group)} aria-pressed={blockTab === group} {...tipFor(group)}
+                      className={`rounded-[2px] border py-1 font-mono text-[7.5px] uppercase tracking-normal transition ${
+                        blockTab === group ? "border-zinc-600 bg-zinc-800 text-orange-400" : "border-zinc-800 bg-zinc-950 text-zinc-500 hover:text-zinc-300"}`}
                     >
-                      <span>{group}</span>
-                      <span className="font-mono text-[8px] text-zinc-600">{blocks.length} {open ? "\u2212" : "+"}</span>
+                      {short}
                     </button>
-                    {open && (
-                      <div className="grid grid-cols-3 gap-1 px-1.5 pb-1.5">
-                        {blocks.map((block) => (
-                          <button
-                            key={block.id} aria-label={block.name} {...tipFor(block.name)}
-                            onClick={() => (armedBlock === block.id ? pickTool("select") : armBlock(block.id))}
-                            draggable onDragStart={(e) => { e.dataTransfer.setData("application/x-korban-block", block.id); e.dataTransfer.effectAllowed = "copy"; setTip(null); }}
-                            className={`flex h-9 items-center justify-center rounded border text-orange-400 transition ${
-                              armedBlock === block.id ? "border-orange-500 bg-orange-500/20" : "border-zinc-800 bg-zinc-950 hover:border-orange-500/40"}`}
-                          >
-                            <svg viewBox={`0 0 ${block.w} ${block.h}`} className="h-6 w-6" style={{ overflow: "visible" }}>
-                              <g fill="none" stroke="currentColor" strokeWidth={Math.max(block.sw, Math.max(block.w, block.h) / 26)} strokeLinecap="round" strokeLinejoin="round"
-                                dangerouslySetInnerHTML={{ __html: block.svg }} />
-                            </svg>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
+              <div className="grid grid-cols-4 gap-[3px]">
+                {DESIGN_BLOCKS.filter((block) => block.group === blockTab).map((block) => (
+                  <button
+                    key={block.id} aria-label={block.name} {...tipFor(block.name)}
+                    onClick={() => (armedBlock === block.id ? pickTool("select") : armBlock(block.id))}
+                    draggable onDragStart={(e) => { e.dataTransfer.setData("application/x-korban-block", block.id); e.dataTransfer.effectAllowed = "copy"; setTip(null); }}
+                    className={`flex aspect-square items-center justify-center rounded-[2px] border text-orange-400 transition ${
+                      armedBlock === block.id ? "border-orange-500 bg-orange-500/20" : "border-zinc-800 bg-zinc-950 hover:border-zinc-500"}`}
+                  >
+                    <svg viewBox={`0 0 ${block.w} ${block.h}`} className="h-6 w-6" style={{ overflow: "visible" }}>
+                      <g fill="none" stroke="currentColor" strokeWidth={Math.max(block.sw, Math.max(block.w, block.h) / 26)} strokeLinecap="round" strokeLinejoin="round"
+                        dangerouslySetInnerHTML={{ __html: block.svg }} />
+                    </svg>
+                  </button>
+                ))}
+              </div>
+              <p className="mt-2 font-mono text-[8px] uppercase tracking-[0.08em] text-zinc-700">Click to stamp &middot; drag to place</p>
             </div>
           </div>
         </aside>
@@ -896,14 +978,6 @@ export default function DesignSpaceInner() {
               <button onClick={() => pickTool("scale")} className="shrink-0 rounded-lg border border-yellow-500/40 bg-yellow-500/10 px-3 py-1.5 text-[10px] font-bold text-yellow-300 transition hover:bg-yellow-500/20">Set Scale</button>
             </div>
           )}
-          {/* An armed tool says what it is waiting for. */}
-          {status && (
-            <div className="flex items-center gap-2 border-b border-orange-500/30 bg-orange-500/[0.07] px-4 py-2">
-              <span className="h-2 w-2 rounded-full bg-orange-400" />
-              <p className="text-[11px] text-orange-200">{status}</p>
-              <button onClick={() => pickTool("select")} className="ml-auto text-[10px] text-zinc-500 hover:text-white">cancel</button>
-            </div>
-          )}
 
           <div
             ref={viewerRef}
@@ -969,6 +1043,14 @@ export default function DesignSpaceInner() {
                     <g stroke={INK} fill="none">
                       <polyline points={[...chain, ...(hover ? [hover] : [])].map((p) => `${p.x},${p.y}`).join(" ")} strokeWidth={1.6 * k} strokeDasharray={`${5 * k},${4 * k}`} />
                       {chain.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r={3 * k} fill={INK} stroke="none" />)}
+                    </g>
+                  )}
+
+                  {/* The line in hand, read at the cursor: how long, and which way. */}
+                  {liveLine && (
+                    <g pointerEvents="none">
+                      <rect x={liveLine.at.x + 12 * k} y={liveLine.at.y + 10 * k} width={(liveLine.text.length * 6.4 + 10) * k} height={16 * k} fill="#0e0d0c" stroke="#3f3f46" strokeWidth={0.75 * k} />
+                      <text x={liveLine.at.x + 17 * k} y={liveLine.at.y + 21.5 * k} fontSize={10.5 * k} fontFamily="ui-monospace, monospace" fill="#e4e4e7" stroke="none">{liveLine.text}</text>
                     </g>
                   )}
 
@@ -1072,26 +1154,37 @@ export default function DesignSpaceInner() {
               </div>
             )}
           </div>
+
+          {/*
+            * The status bar.
+            *
+            * One line under the sheet that always says which tool is in hand
+            * and what it is waiting for, with the cursor's position and the
+            * aids that are on. It replaces the coloured strip that used to
+            * appear above the sheet and push the drawing down each time a
+            * tool was picked.
+            */}
+          <div className="flex h-7 flex-shrink-0 items-center gap-3 border-t border-zinc-800 bg-[#0e0d0c] px-3 font-mono text-[10px]">
+            <span className={`flex-shrink-0 font-bold uppercase tracking-[0.12em] ${armed ? "text-orange-400" : "text-zinc-400"}`}>{statusName}</span>
+            <span className="min-w-0 flex-1 truncate text-zinc-400">{statusHint}</span>
+            {armed && <button onClick={() => pickTool("select")} className="flex-shrink-0 uppercase tracking-[0.1em] text-zinc-600 hover:text-white">Esc</button>}
+            <span ref={coordRef} className="flex-shrink-0 tabular-nums text-zinc-500" />
+            <span className={`flex-shrink-0 uppercase tracking-[0.1em] ${puf > 0 ? "text-zinc-400" : "text-zinc-700"}`} title="Clicks catch the ends and corners of runs already drawn">Snap</span>
+            <span className={`flex-shrink-0 uppercase tracking-[0.1em] ${puf > 0 ? "text-zinc-400" : "text-zinc-700"}`} title="Lines hold level and plumb when drawn within a few degrees of square">Ortho</span>
+          </div>
         </section>
 
         {/* ---- Right panel: the count, then the runs ---------------------- */}
         <aside className="flex w-[250px] flex-shrink-0 flex-col overflow-y-auto border-l border-zinc-900 bg-[#080604]">
           <div className="border-b border-zinc-900 px-4 py-3">
             <p className="mb-2 text-[10px] font-bold uppercase tracking-[0.2em] text-white">Count</p>
-            {/* Frames and planks are what a run buys, so they are the two lit. */}
-            <div className="mb-1 grid grid-cols-2 gap-1">
-              {[["Frames", count.frames], ["Planks", count.planks]].map(([label, value]) => (
-                <div key={label} className="rounded-lg border border-orange-500/60 bg-orange-500/10 p-2 text-center" style={{ boxShadow: "0 0 10px rgba(249,115,22,0.2)" }}>
-                  <p className="text-[7px] uppercase text-orange-300/80">{label}</p>
-                  <p className="font-mono text-[18px] font-bold leading-tight text-orange-400">{Number(value).toLocaleString()}</p>
-                </div>
-              ))}
-            </div>
-            <div className="grid grid-cols-3 gap-1">
-              {[["LF", Math.round(count.linealFeet)], ["Bays", count.bays], ["Legs", count.legs]].map(([label, value]) => (
-                <div key={label} className="rounded-lg border border-zinc-800 bg-black p-1.5 text-center">
-                  <p className="text-[7px] uppercase text-zinc-600">{label}</p>
-                  <p className="font-mono text-[11px] font-bold text-zinc-200">{Number(value).toLocaleString()}</p>
+            {/* Frames and planks are what a run buys, so they are the two lit.
+                Set out as a schedule: a label, a figure, a rule under each. */}
+            <div className="border border-zinc-800 bg-black font-mono">
+              {([["Frames", count.frames, true], ["Planks", count.planks, true], ["Lineal ft", Math.round(count.linealFeet), false], ["Bays", count.bays, false], ["Legs", count.legs, false]] as const).map(([label, value, lit]) => (
+                <div key={label} className="flex items-baseline justify-between border-b border-zinc-900 px-2.5 py-1.5 last:border-0">
+                  <span className="text-[9px] uppercase tracking-[0.14em] text-zinc-500">{label}</span>
+                  <span className={lit ? "text-[15px] font-bold text-orange-400" : "text-[11px] text-zinc-200"}>{Number(value).toLocaleString()}</span>
                 </div>
               ))}
             </div>
@@ -1099,7 +1192,7 @@ export default function DesignSpaceInner() {
 
             {/* Every block placed, counted by what it is. */}
             {sheet.blocks.length > 0 && (
-              <div className="mt-2 rounded-lg border border-zinc-800 bg-black p-2">
+              <div className="mt-2 rounded-[2px] border border-zinc-800 bg-black p-2">
                 <p className="mb-1 text-[9px] uppercase tracking-wider text-zinc-500">Blocks placed</p>
                 {DESIGN_BLOCKS.filter((block) => sheet.blocks.some((b) => b.blockId === block.id)).map((block) => (
                   <div key={block.id} className="flex justify-between border-b border-zinc-900 py-1 text-[9px] last:border-0">
@@ -1124,7 +1217,7 @@ export default function DesignSpaceInner() {
               return (
                 <div
                   key={run.id} onClick={() => setSelectedRun(run.id)}
-                  className={`cursor-pointer space-y-2 rounded-xl border p-3 transition ${open ? "border-orange-500/40 bg-orange-500/5" : "border-zinc-800 bg-black hover:border-zinc-700"}`}
+                  className={`cursor-pointer space-y-2 rounded-[3px] border p-3 transition ${open ? "border-orange-500/40 bg-orange-500/5" : "border-zinc-800 bg-black hover:border-zinc-700"}`}
                 >
                   <div className="flex items-center justify-between">
                     <span className={`text-[10px] font-bold ${open ? "text-orange-300" : "text-zinc-200"}`}>Run {run.label}</span>
@@ -1142,7 +1235,7 @@ export default function DesignSpaceInner() {
                       }}
                       onBlur={() => setHeightDrafts((prev) => { const next = { ...prev }; delete next[run.id]; return next; })}
                       placeholder="47'-6&quot;"
-                      className={`min-w-0 flex-1 rounded-lg border px-2 py-1 text-right font-mono text-[10px] outline-none placeholder:text-zinc-700 ${
+                      className={`min-w-0 flex-1 rounded-[2px] border px-2 py-1 text-right font-mono text-[10px] outline-none placeholder:text-zinc-700 ${
                         run.heightFt > 0 ? "border-zinc-800 bg-zinc-900 text-orange-300 focus:border-orange-500/50" : "border-amber-500/40 bg-zinc-950 text-amber-200 focus:border-amber-400"}`}
                     />
                   </div>
@@ -1153,7 +1246,7 @@ export default function DesignSpaceInner() {
                       {([["Outer", false], ["Inner", true]] as const).map(([label, value]) => (
                         <button
                           key={label} onClick={() => updateRun(run.id, { flipped: value })}
-                          className={`flex-1 rounded-lg border px-2 py-1 text-[9px] font-bold transition ${
+                          className={`flex-1 rounded-[2px] border px-2 py-1 text-[9px] font-bold transition ${
                             run.flipped === value ? "border-orange-500 bg-orange-500 text-black" : "border-zinc-800 text-zinc-400 hover:border-orange-500/40"}`}
                         >
                           {label}
@@ -1182,7 +1275,7 @@ export default function DesignSpaceInner() {
                       ? [["Bays", r.bays], ["Legs", r.legs], ["Frames/leg", r.framesPerLeg || "–"]]
                       : []
                     ).map(([label, value]) => (
-                      <div key={label} className="rounded-lg border border-zinc-800 bg-black p-1.5 text-center">
+                      <div key={label} className="rounded-[2px] border border-zinc-800 bg-black p-1.5 text-center">
                         <p className="text-[7px] uppercase text-zinc-600">{label}</p>
                         <p className="font-mono text-[11px] font-bold text-zinc-200">{value}</p>
                       </div>
@@ -1190,7 +1283,7 @@ export default function DesignSpaceInner() {
                   </div>
                   <div className="grid grid-cols-2 gap-1">
                     {[["Frames", r.frames], ["Planks", r.planks]].map(([label, value]) => (
-                      <div key={label} className="rounded-lg border border-orange-500/30 bg-orange-500/5 p-1.5 text-center">
+                      <div key={label} className="rounded-[2px] border border-orange-500/30 bg-orange-500/5 p-1.5 text-center">
                         <p className="text-[7px] uppercase text-orange-300/70">{label}</p>
                         <p className="font-mono text-[11px] font-bold text-orange-300">{Number(value).toLocaleString()}</p>
                       </div>
@@ -1208,7 +1301,7 @@ export default function DesignSpaceInner() {
                           Reset Legs
                         </button>
                       )}
-                      <button onClick={() => removeRun(run.id)} className="rounded-lg border border-zinc-800 px-2 py-1.5 text-[9px] text-zinc-600 transition hover:border-red-500/40 hover:text-red-400">Remove</button>
+                      <button onClick={() => removeRun(run.id)} className="rounded-[2px] border border-zinc-800 px-2 py-1.5 text-[9px] text-zinc-600 transition hover:border-red-500/40 hover:text-red-400">Remove</button>
                     </div>
                   )}
                 </div>

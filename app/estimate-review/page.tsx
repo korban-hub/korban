@@ -11,6 +11,7 @@ import {
   getActiveElevation,
   getActiveProject,
   readTier,
+  quickBidLayoutOf,
   saveActiveElevation,
   updateActiveProject,
   stockingHours,
@@ -2531,6 +2532,21 @@ function ProposalTab({
   // it goes to the client.
   const [activeField, setActiveField] = useState<string | null>(null);
   const [presenting, setPresenting] = useState(false);
+  /*
+   * A bid that came from a Design Space layout has no presentation.
+   *
+   * It is priced from frames and planks and never went through Set Scaffold,
+   * so there is no model to turn or plan to animate. The proposal is the
+   * whole of what it sends; asking for the presentation says so instead of
+   * opening on a scaffold it would have to invent.
+   */
+  const [noPresentation, setNoPresentation] = useState(false);
+  const isLayoutBid = () => {
+    try {
+      return presentationData.depth === "quick-bid"
+        && quickBidLayoutOf(readTier(getActiveElevation(), "quick-bid")) !== null;
+    } catch { return false; }
+  };
   /** Shows for a moment after the link is copied, then goes away. */
   const [linkCopied, setLinkCopied] = useState(false);
   /** Set once the bid has been printed, saved or shared. */
@@ -2619,6 +2635,23 @@ function ProposalTab({
     <Workspace>
       {presenting && (
         <BidPresentation data={presentationData} onClose={() => setPresenting(false)} />
+      )}
+      {noPresentation && (
+        <div className="korban-no-print fixed inset-0 z-[1000] flex items-center justify-center bg-black/70 p-6" onClick={() => setNoPresentation(false)}>
+          <div className="w-full max-w-sm rounded-2xl border border-orange-500/30 bg-korban-header p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <p className="font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-orange-400">Bid presentation</p>
+            <p className="mt-2 text-sm font-semibold text-white">Not available through Quick Bid.</p>
+            <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+              This bid was priced from a Design Space layout, which has no model to present. The proposal is ready to print or send.
+            </p>
+            <button
+              onClick={() => setNoPresentation(false)}
+              className="mt-4 w-full rounded-lg bg-orange-500 py-2 font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-black transition hover:bg-orange-400"
+            >
+              OK
+            </button>
+          </div>
+        </div>
       )}
       <div className="grid items-start gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(380px,0.95fr)]">
         {/* -- Entry side ----------------------------------------------- */}
@@ -2814,13 +2847,14 @@ function ProposalTab({
                 Print / PDF
               </button>
               <button
-                onClick={() => setPresenting(true)}
+                onClick={() => { if (isLayoutBid()) setNoPresentation(true); else setPresenting(true); }}
                 className="rounded border border-orange-500/50 bg-orange-500/10 px-2.5 py-1 font-mono text-[10px] font-bold text-orange-300 transition hover:border-orange-500 hover:bg-orange-500/20"
               >
                 + Bid presentation
               </button>
               <button
                 onClick={async () => {
+                  if (isLayoutBid()) { setNoPresentation(true); return; }
                   // The whole bid rides in the link, so there is nothing to
                   // upload and nothing for the client to log into.
                   stampIssued();

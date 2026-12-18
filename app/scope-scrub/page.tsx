@@ -22,11 +22,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { KorbanHeader, type KorbanMenuLink } from "@/components/korban";
 import { getBackendSettings } from "@/lib/backendStore";
-import { getActiveProject, updateActiveProject, type ProjectRecord } from "@/lib/projectStore";
+import { getActiveProject, listProjects, setActiveProjectId, updateActiveProject, type ProjectRecord } from "@/lib/projectStore";
 import {
   SCOPE_DOC_TYPES,
   buildContractSheet,
   categoriesFor,
+  loadStandaloneScrubs,
+  saveStandaloneScrubs,
+  searchPages,
   contractSheetText,
   hitKey,
   keepScrubFile,
@@ -272,9 +275,37 @@ export default function ScopeScrubPage() {
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   // Subcontracts have two readings of the same paper: the keyword hits and the contract sheet.
   const [view, setView] = useState<"keywords" | "sheet">("keywords");
+  /*
+   * On a job, or on its own.
+   *
+   * Opened from the Plan Desk it is that job's Scope Scrub. Opened from the
+   * menu it belongs to no job: it starts empty, keeps its scrubs on this
+   * machine, and any of them can be added to a job afterwards.
+   */
+  const [standalone, setStandalone] = useState(true);
+  const standaloneRef = useRef(true);
+  const [scrubs, setScrubs] = useState<ScopeScrubRecord[]>([]);
+  const scrubsRef = useRef<ScopeScrubRecord[]>([]);
+  const [jobPickerOpen, setJobPickerOpen] = useState(false);
+  /** A word typed on the page, for whatever the keyword list did not carry. */
+  const [query, setQuery] = useState("");
+  /** Bumped when the document's text is read again, so the search runs again. */
+  const [textVersion, setTextVersion] = useState(0);
+  const searchInput = useRef<HTMLInputElement>(null);
+
+  /** Writes the list of scrubs to wherever this page is working: the job, or this machine. */
+  function writeScrubs(next: ScopeScrubRecord[]) {
+    scrubsRef.current = next;
+    setScrubs(next);
+    if (standaloneRef.current) {
+      if (!saveStandaloneScrubs(next)) setError("This machine is out of room to keep standalone scrubs. Add this one to a job to keep it.");
+    } else {
+      setProject(updateActiveProject({ scopeScrubs: next }));
+    }
+  }
 
   // ---- Scrub ----------------------------------------------------------
-  const runScrub = useCallback(async (file: File, type: ScopeDocType, lib: ScopeLibrary, proj: ProjectRecord) => {
+  const runScrub = useCallback(async (file: File, type: ScopeDocType, lib: ScopeLibrary) => {
     setError(null);
     setBusy(`Reading ${file.name}…`);
     try {
@@ -299,9 +330,9 @@ export default function ScopeScrubPage() {
       keepScrubFile(record.id, file);
       keepScrubPages(record.id, pages);
       setView("keywords");
-      const next = updateActiveProject({ scopeScrubs: [record, ...proj.scopeScrubs] });
-      setProject(next);
+      writeScrubs([record, ...scrubsRef.current]);
       setCurrent(record);
+      setQuery("");
       setStarting(false);
       setPendingFile(null);
       setOpenTerms(new Set());
@@ -325,18 +356,34 @@ export default function ScopeScrubPage() {
     setLibrary(settings.scope);
     setProject(active);
     const pending = takePendingScopeDrop();
+    const wanted = takePendingScopeOpen();
+    /* Sent here by a job, or reloaded while on one. Marked in the address so
+       a reload stays on the job instead of falling back to standalone. */
+    const onJob = Boolean(pending) || Boolean(wanted)
+      || new URLSearchParams(window.location.search).get("job") === "1";
+    standaloneRef.current = !onJob;
+    setStandalone(!onJob);
+    if (onJob) {
+      window.history.replaceState(null, "", "/scope-scrub?job=1");
+      scrubsRef.current = active.scopeScrubs;
+      setScrubs(active.scopeScrubs);
+    } else {
+      const kept = loadStandaloneScrubs();
+      scrubsRef.current = kept;
+      setScrubs(kept);
+    }
     if (pending) {
       if (pending.docType) {
         setDocType(pending.docType);
-        void runScrub(pending.file, pending.docType, settings.scope, active);
+        void runScrub(pending.file, pending.docType, settings.scope);
       } else {
         setPendingFile(pending.file);
         setStarting(true);
       }
-    } else if (active.scopeScrubs.length > 0) {
-      const wanted = takePendingScopeOpen();
+    } else if (onJob && active.scopeScrubs.length > 0) {
       setCurrent(active.scopeScrubs.find((s) => s.id === wanted) ?? active.scopeScrubs[0]);
     } else {
+      /* Standalone always opens clean. Earlier ones are listed to reopen. */
       setStarting(true);
     }
     setHydrated(true);
@@ -349,7 +396,7 @@ export default function ScopeScrubPage() {
       setError("Scope Scrub reads PDFs. Save the document as a PDF and drop it again.");
       return;
     }
-    void runScrub(file, docType, library, project);
+    void runScrub(file, docType, library);
   }
 
   // ---- Save marks and answers -----------------------------------------
@@ -358,11 +405,10 @@ export default function ScopeScrubPage() {
     setCurrent(record);
     if (saveTimer.current) window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(() => {
-      const active = getActiveProject();
-      const scrubs = active.scopeScrubs.some((s) => s.id === record.id)
-        ? active.scopeScrubs.map((s) => (s.id === record.id ? record : s))
-        : [record, ...active.scopeScrubs];
-      setProject(updateActiveProject({ scopeScrubs: scrubs }));
+      const list = scrubsRef.current;
+      writeScrubs(list.some((s) => s.id === record.id)
+        ? list.map((s) => (s.id === record.id ? record : s))
+        : [record, ...list]);
       setSavedAt(new Date().toISOString());
     }, 400);
   }, []);
@@ -415,12 +461,62 @@ export default function ScopeScrubPage() {
 
   function deleteCurrent() {
     if (!current || !project) return;
-    if (!window.confirm(`Remove this scrub of ${current.fileName} from the job? The marks and answers go with it.`)) return;
-    const scrubs = project.scopeScrubs.filter((s) => s.id !== current.id);
-    const next = updateActiveProject({ scopeScrubs: scrubs });
-    setProject(next);
-    setCurrent(scrubs[0] ?? null);
-    if (scrubs.length === 0) setStarting(true);
+    if (!window.confirm(`Remove this scrub of ${current.fileName}${standalone ? "" : " from the job"}? The marks and answers go with it.`)) return;
+    const left = scrubsRef.current.filter((s) => s.id !== current.id);
+    writeScrubs(left);
+    setCurrent(left[0] ?? null);
+    if (left.length === 0) setStarting(true);
+  }
+
+  /**
+   * Puts a standalone scrub on a job.
+   *
+   * The job becomes the open job and the page becomes that job's Scope Scrub,
+   * with this scrub at the top. It leaves the standalone list: it has a home.
+   */
+  function addToJob(projectId: string) {
+    if (!current || !standalone) return;
+    const record = current;
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveStandaloneScrubs(scrubsRef.current.filter((s) => s.id !== record.id));
+    setActiveProjectId(projectId);
+    const job = getActiveProject();
+    const next = [record, ...job.scopeScrubs.filter((s) => s.id !== record.id)];
+    standaloneRef.current = false;
+    setStandalone(false);
+    scrubsRef.current = next;
+    setScrubs(next);
+    setProject(updateActiveProject({ scopeScrubs: next }));
+    setSavedAt(new Date().toISOString());
+    setJobPickerOpen(false);
+    window.history.replaceState(null, "", "/scope-scrub?job=1");
+  }
+
+  // ---- Search the document --------------------------------------------
+  const pageText = current ? scrubPageText(current.id) : undefined;
+  const found = useMemo(
+    () => (pageText && query.trim().length >= 2 ? searchPages(pageText, query) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pageText, query, textVersion],
+  );
+
+  /** The text is only held while the page is open. This reads the PDF again to get it back. */
+  async function rereadForSearch(file: File | null) {
+    if (!file || !current) return;
+    setError(null);
+    setBusy(`Reading ${file.name}…`);
+    try {
+      const { pages } = await readPdfPages(file, setBusy);
+      keepScrubFile(current.id, file);
+      keepScrubPages(current.id, pages);
+      setNeedFile(false);
+      setTextVersion((v) => v + 1);
+      searchInput.current?.focus();
+    } catch (e) {
+      setError(`Could not read that PDF${e instanceof Error && e.message ? `: ${e.message}` : "."}`);
+    } finally {
+      setBusy(null);
+    }
   }
 
   // ---- Open the PDF at a page -----------------------------------------
@@ -482,7 +578,7 @@ export default function ScopeScrubPage() {
     <main className="min-h-screen bg-korban-base text-white">
       <KorbanHeader
         title="Scope Scrub"
-        subtitle={project.projectName || "Untitled project"}
+        subtitle={standalone ? "Standalone \u2014 not on a job" : (project.projectName || "Untitled project")}
         menuLinks={menuLinks}
         menuOpen={menuOpen}
         onMenuToggle={() => setMenuOpen((o) => !o)}
@@ -492,8 +588,34 @@ export default function ScopeScrubPage() {
           <>
             {savedAt && current && !starting && (
               <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-600">
-                Saved to job {new Date(savedAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}
+                {standalone ? "Saved on this machine" : "Saved to job"} {new Date(savedAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}
               </span>
+            )}
+            {standalone && current && !starting && (
+              <div className="relative">
+                <button
+                  onClick={() => setJobPickerOpen((o) => !o)}
+                  title="Put this scrub on a job"
+                  className="rounded-lg border border-zinc-400 bg-zinc-300 px-3.5 py-2 font-mono text-[10px] font-bold uppercase tracking-[0.14em] text-zinc-900 transition hover:bg-zinc-200"
+                >
+                  Add to job
+                </button>
+                {jobPickerOpen && (
+                  <div className="absolute right-0 top-11 z-[999] max-h-72 w-64 overflow-y-auto rounded-2xl border border-orange-500/20 bg-korban-header p-2 shadow-2xl">
+                    <p className="px-3 pb-1 pt-1 font-mono text-[9px] uppercase tracking-[0.16em] text-zinc-600">Which job</p>
+                    {listProjects().length === 0 && <p className="px-3 py-2 text-xs text-zinc-500">No jobs yet. Start one from the Bid Room.</p>}
+                    {listProjects().map((job) => (
+                      <button
+                        key={job.projectId}
+                        onClick={() => addToJob(job.projectId)}
+                        className="block w-full truncate rounded-xl px-3 py-2 text-left text-xs font-semibold text-zinc-300 hover:bg-orange-500/10 hover:text-orange-300"
+                      >
+                        {job.projectName || "Untitled project"}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
             {current && !starting && (
               <button
@@ -522,8 +644,9 @@ export default function ScopeScrubPage() {
           pendingFile={pendingFile}
           onFile={startWith}
           onCancel={current ? () => { setStarting(false); setPendingFile(null); setError(null); } : null}
-          previous={project.scopeScrubs}
-          onOpen={(s) => { setCurrent(s); setStarting(false); setView("keywords"); }}
+          previous={scrubs}
+          previousLabel={standalone ? "Standalone scrubs on this machine" : "On this job"}
+          onOpen={(s) => { setCurrent(s); setStarting(false); setView("keywords"); setQuery(""); }}
           library={library}
           fileInput={fileInput}
         />
@@ -553,7 +676,7 @@ export default function ScopeScrubPage() {
                 {(summary.byMark.assess ?? 0) > 0 && (
                   <>
                     <button
-                      onClick={() => openRfiSheet(current, library, project.projectName, getBackendSettings().company.companyName)}
+                      onClick={() => openRfiSheet(current, library, standalone ? "" : project.projectName, getBackendSettings().company.companyName)}
                       title="Every Assess hit as a numbered question to the GC - prints from its own window"
                       className="rounded-lg border border-amber-400/50 bg-amber-400/10 px-3 py-2 font-mono text-[10px] text-amber-200 transition hover:bg-amber-400/20"
                     >
@@ -561,7 +684,7 @@ export default function ScopeScrubPage() {
                     </button>
                     <button
                       onClick={() => {
-                        const { title, lines } = rfiText(current, library, project.projectName);
+                        const { title, lines } = rfiText(current, library, standalone ? "" : project.projectName);
                         void navigator.clipboard?.writeText([title, "", ...lines].join("\n")).then(() => setCopied(true));
                         window.setTimeout(() => setCopied(false), 1600);
                       }}
@@ -590,6 +713,59 @@ export default function ScopeScrubPage() {
           {error && (
             <p className="xl:col-span-3 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">{error}</p>
           )}
+          {/* ---- Search ------------------------------------------------ */}
+          {/* For the word the keyword list does not carry. Looks through the
+              same text the scrub read, scanned pages included. */}
+          <div className="xl:col-span-3 rounded-xl border border-zinc-800 bg-black/40">
+            <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+              <span className="font-mono text-[9.5px] uppercase tracking-[0.18em] text-zinc-600">Search document</span>
+              <input
+                ref={searchInput}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Escape") setQuery(""); }}
+                placeholder="any word or phrase"
+                className="min-w-[180px] flex-1 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[12px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-orange-500/50"
+              />
+              {query && (
+                <button onClick={() => setQuery("")} className="font-mono text-[10px] text-zinc-600 hover:text-zinc-300">Clear</button>
+              )}
+              {found && (
+                <span className="font-mono text-[10px] text-zinc-500">
+                  {found.total === 0 ? "not in this document" : `${found.total} place${found.total === 1 ? "" : "s"} · ${new Set(found.hits.map((h) => h.page)).size} page${new Set(found.hits.map((h) => h.page)).size === 1 ? "" : "s"}`}
+                </span>
+              )}
+            </div>
+            {query.trim().length >= 2 && !pageText && (
+              <div className="flex flex-wrap items-center gap-3 border-t border-zinc-900 px-3 py-2 text-[11px] text-zinc-400">
+                The document&apos;s text isn&apos;t held after a reload. Attach <span className="font-mono text-zinc-200">{current.fileName}</span> again to search it.
+                <label className="cursor-pointer rounded border border-orange-500/40 bg-orange-500/10 px-2.5 py-1 font-mono text-[10px] text-orange-200">
+                  {busy ?? "Choose PDF"}
+                  <input type="file" accept="application/pdf" className="hidden" disabled={Boolean(busy)} onChange={(e) => { void rereadForSearch(e.target.files?.[0] ?? null); e.target.value = ""; }} />
+                </label>
+              </div>
+            )}
+            {found && found.hits.length > 0 && (
+              <div className="grid max-h-[340px] gap-1.5 overflow-y-auto border-t border-zinc-900 px-3 py-2.5">
+                {found.hits.map((hit, i) => (
+                  <div key={`${hit.page}-${i}`} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3 rounded-r-md border-l-2 border-l-zinc-800 bg-white/[0.015] px-2.5 py-1.5">
+                    <p className="text-[11px] leading-[1.55] text-zinc-400">
+                      {hit.sentence.slice(0, hit.start)}
+                      <mark className="rounded-[2px] bg-orange-500/25 px-0.5 font-semibold text-white">{hit.sentence.slice(hit.start, hit.end)}</mark>
+                      {hit.sentence.slice(hit.end)}
+                    </p>
+                    <button onClick={() => openPage(hit.page)} className="whitespace-nowrap font-mono text-[10px] text-orange-300 hover:underline" title="Open the PDF at this page">
+                      p. {hit.page}
+                    </button>
+                  </div>
+                ))}
+                {found.total > found.hits.length && (
+                  <p className="font-mono text-[10px] text-zinc-600">Showing the first {found.hits.length} of {found.total}. Narrow the search to see the rest.</p>
+                )}
+              </div>
+            )}
+          </div>
+
           {needFile && (
             <div className="xl:col-span-3 flex flex-wrap items-center gap-3 rounded border border-zinc-800 bg-black/40 px-3 py-2 text-[11px] text-zinc-400">
               The PDF isn&apos;t held after a reload - the hits are. Re-attach <span className="font-mono text-zinc-200">{current.fileName}</span> to open pages.
@@ -633,7 +809,7 @@ export default function ScopeScrubPage() {
                 onAdd={addSheetRow}
                 onRemove={removeSheetRow}
                 onPage={openPage}
-                projectName={project.projectName}
+                projectName={standalone ? "" : project.projectName}
               />
             )
           ) : (<>
@@ -655,13 +831,13 @@ export default function ScopeScrubPage() {
               <Switch on={hideSilent} onChange={setHideSilent} label="Hide silent terms" />
               <Switch on={markedOnly} onChange={setMarkedOnly} label="Marked only" />
             </div>
-            {project.scopeScrubs.length > 1 && (
+            {scrubs.length > 1 && (
               <div className="mt-3 border-t border-zinc-900 pt-3">
-                <p className="px-2 pb-1.5 font-mono text-[9.5px] uppercase tracking-[0.18em] text-zinc-600">On this job</p>
-                {project.scopeScrubs.map((s) => (
+                <p className="px-2 pb-1.5 font-mono text-[9.5px] uppercase tracking-[0.18em] text-zinc-600">{standalone ? "Standalone" : "On this job"}</p>
+                {scrubs.map((s) => (
                   <button
                     key={s.id}
-                    onClick={() => { setCurrent(s); setOpenTerms(new Set()); }}
+                    onClick={() => { setCurrent(s); setOpenTerms(new Set()); setQuery(""); }}
                     className={`block w-full truncate rounded px-2 py-1 text-left text-[10.5px] transition ${s.id === current.id ? "bg-orange-500/10 text-orange-200" : "text-zinc-500 hover:bg-zinc-900 hover:text-zinc-200"}`}
                     title={s.fileName}
                   >
@@ -1038,8 +1214,9 @@ function HitList({
 
 /** Choose the document, drop the PDF. */
 function StartPanel({
-  docType, setDocType, busy, error, pendingFile, onFile, onCancel, previous, onOpen, library, fileInput,
+  docType, setDocType, busy, error, pendingFile, onFile, onCancel, previous, previousLabel, onOpen, library, fileInput,
 }: {
+  previousLabel: string;
   docType: ScopeDocType;
   setDocType: (t: ScopeDocType) => void;
   busy: string | null;
@@ -1123,7 +1300,7 @@ function StartPanel({
 
       {previous.length > 0 && (
         <div className="rounded-xl border border-zinc-800 bg-black/40 p-4">
-          <p className="font-mono text-[9.5px] uppercase tracking-[0.18em] text-zinc-600">On this job</p>
+          <p className="font-mono text-[9.5px] uppercase tracking-[0.18em] text-zinc-600">{previousLabel}</p>
           <div className="mt-2 grid gap-1.5">
             {previous.map((s) => {
               const sum = summarizeScrub(s, library);

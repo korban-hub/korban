@@ -26,6 +26,8 @@ import {
   computeFrameMakeup,
   largestBayWithin,
   planksPerBayForWidth,
+  type QuickBidLayout,
+  type QuickBidLayoutRun,
 } from "@/lib/projectStore";
 
 // ----------------------------------------------------------------------
@@ -581,4 +583,51 @@ export function cloudPath(a: PlanPoint, b: PlanPoint, bump: number): string {
     }
   });
   return `${d} Z`;
+}
+
+
+// ----------------------------------------------------------------------
+// Sending a draft to a Quick Bid
+// ----------------------------------------------------------------------
+
+/**
+ * A draft, as the layout a Quick Bid is priced from.
+ *
+ * Every run on every sheet that has a scale, counted exactly as the sheet
+ * counts it on screen - the same set-out, the same leg edits. Blocks and
+ * markup are drawing, not material, and are not part of it. Null when the
+ * draft has nothing counted to send.
+ */
+export function layoutFromDraft(
+  draft: DesignDraft,
+  opts: { reachFt: number; jackMaxIn: number; standoffFt: number },
+): QuickBidLayout | null {
+  const runs: QuickBidLayoutRun[] = [];
+  const pages = Object.keys(draft.sheets).sort((a, b) => Number(a) - Number(b));
+  const several = pages.filter((page) => (draft.sheets[page]?.runs.length ?? 0) > 0).length > 1;
+  for (const page of pages) {
+    const sheet = draft.sheets[page];
+    if (!sheet || !sheet.puf || sheet.puf <= 0 || sheet.runs.length === 0) continue;
+    for (const laid of laySheet(sheet, opts)) {
+      if (laid.frames <= 0 || laid.lengthFt <= 0) continue;
+      runs.push({
+        label: several ? `${laid.run.label} (p.${page})` : laid.run.label,
+        lengthFt: Math.round(laid.lengthFt * 10) / 10,
+        heightFt: laid.run.heightFt,
+        bayFt: laid.run.bayFt,
+        widthFt: laid.run.widthFt,
+        legs: laid.legs, bays: laid.bays, frames: laid.frames, planks: laid.planks,
+      });
+    }
+  }
+  if (runs.length === 0) return null;
+  const sum = (pick: (run: QuickBidLayoutRun) => number) => runs.reduce((total, run) => total + pick(run), 0);
+  return {
+    draftId: draft.id,
+    name: draft.name.trim(),
+    sentAt: new Date().toISOString(),
+    runs,
+    lengthFt: Math.round(sum((r) => r.lengthFt) * 10) / 10,
+    legs: sum((r) => r.legs), bays: sum((r) => r.bays), frames: sum((r) => r.frames), planks: sum((r) => r.planks),
+  };
 }

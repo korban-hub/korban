@@ -31,7 +31,18 @@ type ScaleState = {
   point1: Pt|null; point2: Pt|null; pickingPoint: 1|2|null; measurementInput: string;
   /** Read off the title block and awaiting a nod, rather than measured here. */
   fromSheet?: boolean;
+  /** Where a locked scale came from: the sheet's printed note, or two picked points. */
+  source?: "sheet" | "points";
+  /** A printed scale that has been proven against a dimension on the sheet. */
+  checked?: boolean;
+  /** The sheet it was locked on. A scale belongs to its sheet. */
+  page?: number;
+  /** Saved before the printed-scale correction, and looks like it needs setting again. */
+  stale?: boolean;
 };
+
+/** What is kept of a locked scale when the job is saved. */
+type SavedScale = { pageUnitsPerFoot: number; label: string; source: "sheet" | "points"; checked: boolean };
 
 type ExtractedPage = { id: string; pageNumber: number; tag: PageTag; thumbnail: string; scale: ScaleState; };
 
@@ -48,6 +59,15 @@ type FloorLevel = {
    * floors traced from different pages stack correctly.
    */
   refPoint: Pt | null;
+  /**
+   * The other closed outlines of this level.
+   *
+   * A breezeway cuts a ground floor into two buildings that are still one
+   * level. `tracePoints` is the outline being worked; these are the ones
+   * already finished. Together they are the level: one name, one reference
+   * point, footage added up.
+   */
+  portions: Pt[][];
 };
 
 type ElevGripArea = {
@@ -91,6 +111,59 @@ type SectionView = {
 };
 
 type DraftPiece = { id: string; type: string; x: number; y: number; };
+
+/*
+ * How much larger than the PDF's own size a sheet is drawn on screen.
+ *
+ * Every point picked on a sheet is measured on that drawing, so every scale
+ * has to be in the drawing's units too. A printed scale is worked out at the
+ * PDF's true size and was being used as it came - which made everything
+ * measured against it read exactly this much long. One number, used both to
+ * draw the sheet and to convert a printed scale, so they cannot drift apart.
+ */
+const RENDER_SCALE = 1.2;
+
+/** How many full-size sheets stay drawn in memory at once. */
+const RENDER_CACHE_SHEETS = 10;
+
+/** A sheet whose short side is under this is almost certainly a reduced print. */
+const FULL_SIZE_SHORT_SIDE_IN = 17;
+
+/** How far a check dimension may miss and still count as a match. */
+const SCALE_CHECK_TOLERANCE = 0.03;
+
+/* Printed scales at the PDF's true size, in points per foot: what an
+   uncorrected "confirmed" scale was saved as. Two picked points never land
+   on one of these exactly. */
+const RAW_PRINTED_SCALES = [
+  ...[1/16, 3/32, 1/8, 3/16, 1/4, 3/8, 1/2, 3/4, 1, 1.5, 3].map(inches => 72 * inches),
+  ...[10, 20, 30, 40, 50, 60, 100].map(feet => 72 / feet),
+];
+function looksUncorrected(puf: number): boolean {
+  return RAW_PRINTED_SCALES.some(raw => Math.abs(raw - puf) < raw * 0.0005);
+}
+
+/*
+ * Sheets the estimator dropped, so the index does not file them again.
+ * Kept per job on this machine.
+ */
+const DROPPED_SHEETS_KEY = "korbanDroppedSheets";
+function readDroppedSheets(projectId: string | undefined): string[] {
+  if (!projectId || typeof window === "undefined") return [];
+  try {
+    const all = JSON.parse(window.localStorage.getItem(DROPPED_SHEETS_KEY) ?? "{}");
+    return Array.isArray(all?.[projectId]) ? all[projectId] : [];
+  } catch { return []; }
+}
+function writeDroppedSheets(projectId: string | undefined, change: (prev: string[]) => string[]) {
+  if (!projectId || typeof window === "undefined") return;
+  try {
+    const all = JSON.parse(window.localStorage.getItem(DROPPED_SHEETS_KEY) ?? "{}") ?? {};
+    all[projectId] = Array.from(new Set(change(Array.isArray(all[projectId]) ? all[projectId] : [])));
+    window.localStorage.setItem(DROPPED_SHEETS_KEY, JSON.stringify(all));
+  } catch { /* remembering is a convenience, not the work */ }
+}
+const sheetKey = (tag: string, pageNumber: number) => `${tag}|${pageNumber}`;
 
 const DEFAULT_SCALE: ScaleState = { locked:false, label:"", pageUnitsPerFoot:null, point1:null, point2:null, pickingPoint:null, measurementInput:"", fromSheet:false };
 const SECTION_LABELS = ["A-A","B-B","C-C","D-D"];
@@ -294,6 +367,23 @@ export default function TakeoffWorkspaceAdvancedPage() {
   const [measureFrom,    setMeasureFrom]    = useState<Pt|null>(null);
   const [measureTo,      setMeasureTo]      = useState<Pt|null>(null);
   const [measurements,   setMeasurements]   = useState<{ a: Pt; b: Pt; ft: number }[]>([]);
+  /** Sheets already drawn, per open document. */
+  const renderCache = useRef<WeakMap<object, Map<string,string>>>(new WeakMap());
+  /** Where the next traced point will land, shown before the click. */
+  const [tracePreview,   setTracePreview]   = useState<Pt|null>(null);
+  /** Every sheet's locked scale, by page number. Saved with the job. */
+  const [pageScales,     setPageScales]     = useState<Record<number, SavedScale>>({});
+  /** The sheet on screen, in inches at the PDF's true size. */
+  const [pageInches,     setPageInches]     = useState<{ w: number; h: number } | null>(null);
+  /** Proving a printed scale against a dimension read off the sheet. */
+  const [checkMode,      setCheckMode]      = useState(false);
+  const [checkFrom,      setCheckFrom]      = useState<Pt|null>(null);
+  const [checkTo,        setCheckTo]        = useState<Pt|null>(null);
+  const [checkSpan,      setCheckSpan]      = useState<{ a: Pt; b: Pt } | null>(null);
+  const [checkInput,     setCheckInput]     = useState("");
+  const [checkFail,      setCheckFail]      = useState<{ reads: number; says: number } | null>(null);
+  /** One height typed once, for every face. */
+  const [heightForAll,   setHeightForAll]   = useState("");
   /** Advice you cannot close is nagging. Both panels dismiss independently. */
   const [walkthroughHidden, setWalkthroughHidden] = useState(false);
   const [readsItHidden,     setReadsItHidden]     = useState(false);
@@ -310,10 +400,12 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
   // Floor
   const [floorLevels,  setFloorLevels]  = useState<FloorLevel[]>([
-    { id:"main", levelName:"Level 1", isKeyFloor:true, linealFeet:0, color:"#f97316", tracePoints:[], traceClosed:false, traceMode:false, stored:false, refPoint:null },
+    { id:"main", levelName:"Level 1", isKeyFloor:true, linealFeet:0, color:"#f97316", tracePoints:[], traceClosed:false, traceMode:false, stored:false, refPoint:null, portions:[] },
   ]);
   const [activeLevel,  setActiveLevel]  = useState("main");
   const [refPickLevelId, setRefPickLevelId] = useState<string|null>(null);
+  /** A level's reference point being dragged to a new spot. */
+  const [refDragLevelId, setRefDragLevelId] = useState<string|null>(null);
   const [overlayStored,setOverlayStored]= useState(false);
 
   // Elevation
@@ -515,7 +607,10 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
       const rows = geo.fullOverlayRows ?? [];
       if (rows.length > 0) {
-        setFloorLevels(rows.map((row, i) => ({
+        /* A portion is saved as a row of its own that names its level's row. */
+        const partOf = (row: unknown) => (row as { portionOf?: number | null }).portionOf ?? null;
+        setFloorLevels(rows.filter(row => partOf(row) === null).map((row, i) => ({
+          portions: rows.filter(other => partOf(other) === row.id && (other.points?.length ?? 0) >= 3).map(other => other.points as Pt[]),
           id: `lvl-${row.id ?? i}`,
           levelName: row.level || `Level ${i + 1}`,
           isKeyFloor: Boolean(row.isKeyFloor),
@@ -536,11 +631,34 @@ export default function TakeoffWorkspaceAdvancedPage() {
       // to get subtly wrong the second time.
       const puf = (geo.scale as { pageUnitsPerFoot?: number } | null)?.pageUnitsPerFoot
         ?? (elev.scale as { pageUnitsPerFoot?: number } | null)?.pageUnitsPerFoot;
-      if (puf && puf > 0) {
+      const kept = ((geo.scale ?? elev.scale) ?? null) as
+        { v?: number; tabs?: Record<string, Partial<ScaleState> | null>; pages?: Record<number, SavedScale> } | null;
+      if (kept?.v === 2 && kept.tabs) {
+        /*
+         * Each tab gets back its own scale, and each sheet its own.
+         *
+         * One figure used to be put on both tabs, so elevations drawn at a
+         * different scale than the plan measured against the plan's.
+         */
+        const back = (saved: Partial<ScaleState> | null | undefined, now: ScaleState): ScaleState =>
+          saved && (saved.pageUnitsPerFoot ?? 0) > 0
+            ? { ...DEFAULT_SCALE, ...saved, locked: true, fromSheet: false, pickingPoint: null, point1: null, point2: null }
+            : now;
+        setPageScales(kept.pages ?? {});
         setTabScales(prev => ({
           ...prev,
-          floor:     { ...prev.floor,     locked: true, pageUnitsPerFoot: puf, label: "" },
-          elevation: { ...prev.elevation, locked: true, pageUnitsPerFoot: puf, label: "" },
+          floor:     back(kept.tabs?.floor, prev.floor),
+          elevation: back(kept.tabs?.elevation, prev.elevation),
+        }));
+      } else if (puf && puf > 0) {
+        /* Saved before scales were kept per sheet. One that sits exactly on a
+           printed scale's raw figure was confirmed off a sheet before the
+           correction, and reads long - flagged, never silently changed. */
+        const stale = looksUncorrected(puf);
+        setTabScales(prev => ({
+          ...prev,
+          floor:     { ...prev.floor,     locked: true, pageUnitsPerFoot: puf, label: "", stale },
+          elevation: { ...prev.elevation, locked: true, pageUnitsPerFoot: puf, label: "", stale },
         }));
       }
 
@@ -654,13 +772,32 @@ export default function TakeoffWorkspaceAdvancedPage() {
      * somewhere else again.
      */
     const own = page.rotate ?? 0;
+    /*
+     * A sheet already drawn is not drawn again.
+     *
+     * Every visit to a page used to redraw it from the PDF - a full-size
+     * sheet, each time, including the one just left. Going back and forth
+     * between a plan and an elevation paid for both on every trip. Kept per
+     * document, so a new plan set starts clean, and capped so a sixty page
+     * set does not sit in memory whole.
+     */
+    const cacheKey = `${n}|${sc}|${(own + rot) % 360}`;
+    let drawn = renderCache.current.get(pdf);
+    if (!drawn) { drawn = new Map(); renderCache.current.set(pdf, drawn); }
+    const had = drawn.get(cacheKey);
+    if (had) { drawn.delete(cacheKey); drawn.set(cacheKey, had); return had; }
     const vp=page.getViewport({ scale:sc, rotation:(own + rot) % 360 });
     const canvas=document.createElement("canvas");
     canvas.width=vp.width; canvas.height=vp.height;
     const ctx=canvas.getContext("2d")!;
     ctx.fillStyle="#18181b"; ctx.fillRect(0,0,canvas.width,canvas.height);
     await page.render({ canvasContext:ctx, viewport:vp }).promise;
-    return canvas.toDataURL("image/jpeg",0.82);
+    const url = canvas.toDataURL("image/jpeg",0.82);
+    drawn.set(cacheKey, url);
+    /* Oldest full-size sheets go first; thumbnails are small and stay. */
+    const full = Array.from(drawn.keys()).filter(k=>parseFloat(k.split("|")[1]) >= 1);
+    for (const k of full.slice(0, Math.max(0, full.length - RENDER_CACHE_SHEETS))) drawn.delete(k);
+    return url;
   }
 
   // Real fit - calculates zoom from image natural size vs container
@@ -736,7 +873,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
         void scanSheets(pdf);
         const wanted = Math.min(Math.max(1, page), pdf.numPages);
         setCurrentPageNo(wanted); setPageNoInput(String(wanted));
-        setViewerUrl(await renderPage(pdf, wanted, 1.2));
+        setViewerUrl(await renderPage(pdf, wanted, RENDER_SCALE));
       }
       if (persist) {
         const projectId = getActiveProject()?.projectId;
@@ -763,7 +900,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     setPageRotations(prev=>({ ...prev, [currentPageNo]: next }));
     if (pdfDoc) {
       setRenderingPage(true);
-      try { setViewerUrl(await renderPage(pdfDoc, currentPageNo, 1.2, next)); }
+      try { setViewerUrl(await renderPage(pdfDoc, currentPageNo, RENDER_SCALE, next)); }
       catch {} finally { setRenderingPage(false); }
       return;
     }
@@ -794,7 +931,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     if (!pdfDoc||renderingPage) return;
     const p=Math.max(1,Math.min(n,totalPages));
     setCurrentPageNo(p); setPageNoInput(String(p)); setRenderingPage(true);
-    try { setViewerUrl(await renderPage(pdfDoc,p,1.2)); }
+    try { setViewerUrl(await renderPage(pdfDoc,p,RENDER_SCALE)); }
     catch {} finally { setRenderingPage(false); }
   }
 
@@ -804,6 +941,14 @@ export default function TakeoffWorkspaceAdvancedPage() {
   // level name fields).
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      /* Esc puts the tool down. Before anything else, so it works while a
+         box on the page still has the cursor. */
+      if (e.key === "Escape" && (measureMode || checkMode)) {
+        e.preventDefault();
+        setMeasureMode(false); setMeasureFrom(null); setMeasureTo(null);
+        endScaleCheck();
+        return;
+      }
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       if (!pdfDoc || totalPages <= 1) return;
@@ -812,7 +957,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [pdfDoc, totalPages, currentPageNo, renderingPage]);
+  }, [pdfDoc, totalPages, currentPageNo, renderingPage, measureMode, checkMode]);
 
   /**
    * Reads the set's own index out of its title blocks.
@@ -880,7 +1025,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
        * or on a title the series contradicts, waits in the panel to be taken -
        * those are the ones worth a human glance, and they are few.
        */
-      const sure = usefulSheets(found).filter(g=>g.confidence==="high");
+      const dropped = readDroppedSheets(getActiveProject()?.projectId);
+      const sure = usefulSheets(found).filter(g=>g.confidence==="high"&&!dropped.includes(sheetKey(g.tag, g.pageNumber)));
       for (const guess of sure) await acceptSheetFrom(pdf, guess);
       setSheetIndexOpen(usefulSheets(found).length > sure.length);
     } finally {
@@ -910,6 +1056,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
     /* Deduped inside the setter rather than against state read out here -
        during the scan's loop that state has not caught up yet. */
     const thumb = await renderPage(pdf, guess.pageNumber, 0.18);
+    /* Taking a sheet back is the estimator changing his mind about dropping it. */
+    writeDroppedSheets(getActiveProject()?.projectId, prev=>prev.filter(k=>k!==sheetKey(guess.tag, guess.pageNumber)));
     setExtractedPages(prev=>prev.some(pg=>pg.pageNumber===guess.pageNumber&&pg.tag===guess.tag) ? prev : [...prev,{
       id:`idx-${guess.tag}-${guess.pageNumber}`,
       pageNumber:guess.pageNumber,
@@ -929,8 +1077,12 @@ export default function TakeoffWorkspaceAdvancedPage() {
       scale: {
         ...DEFAULT_SCALE,
         label: guess.scaleLabel,
-        pageUnitsPerFoot: guess.pageUnitsPerFootHint,
+        /* At the size the sheet is drawn on screen, which is what every
+           picked point is measured in. */
+        pageUnitsPerFoot: guess.pageUnitsPerFootHint ? guess.pageUnitsPerFootHint * RENDER_SCALE : null,
         fromSheet: Boolean(guess.pageUnitsPerFootHint),
+        source: "sheet" as const,
+        page: guess.pageNumber,
       },
     }]);
   }
@@ -952,6 +1104,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     if (extractedPages.find(p=>p.pageNumber===currentPageNo&&p.tag===tag)) return;
     let thumb=viewerUrl;
     if (pdfDoc) thumb=await renderPage(pdfDoc,currentPageNo,0.18);
+    writeDroppedSheets(getActiveProject()?.projectId, prev=>prev.filter(k=>k!==sheetKey(tag, currentPageNo)));
     const pg:ExtractedPage = { id:`${activeTab}-${currentPageNo}`, pageNumber:currentPageNo, tag, thumbnail:thumb, scale:{...tabScales[activeTab]} };
     setExtractedPages(prev=>[...prev,pg]);
     setActiveExtracted(pg);
@@ -962,7 +1115,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     if (!pdfDoc) return;
     setCurrentPageNo(pg.pageNumber); setPageNoInput(String(pg.pageNumber)); setRenderingPage(true);
     try {
-      setViewerUrl(await renderPage(pdfDoc,pg.pageNumber,1.2));
+      setViewerUrl(await renderPage(pdfDoc,pg.pageNumber,RENDER_SCALE));
       // Only restore this page's saved scale if it was actually locked when
       // extracted, and only when the tab doesn't already have a scale set.
       // Previously this overwrote unconditionally, so clicking a thumbnail
@@ -981,10 +1134,10 @@ export default function TakeoffWorkspaceAdvancedPage() {
        * wiping work: that was the old "scale doesn't persist" bug.
        */
       setTabScales(prev=>{
-        const current = prev[activeTab];
+        const saved = pageScales[pg.pageNumber];
+        if (saved) return { ...prev, [activeTab]: lockedFrom(saved, pg.pageNumber) };
         const brought = pg.scale?.locked || pg.scale?.fromSheet;
-        if (brought) return { ...prev, [activeTab]: pg.scale };
-        if (current?.locked) return prev;
+        if (brought) return { ...prev, [activeTab]: { ...pg.scale, page: pg.pageNumber } };
         return prev;
       });
     } catch {} finally { setRenderingPage(false); }
@@ -993,6 +1146,158 @@ export default function TakeoffWorkspaceAdvancedPage() {
   // -- Scale ------------------------------------------------------------------
   const scale=tabScales[activeTab];
   function setScale(u:Partial<ScaleState>) { setTabScales(p=>({...p,[activeTab]:{...p[activeTab],...u}})); }
+
+  function lockedFrom(saved: SavedScale, pageNo: number): ScaleState {
+    return { ...DEFAULT_SCALE, locked: true, pageUnitsPerFoot: saved.pageUnitsPerFoot, label: saved.label,
+             source: saved.source, checked: saved.checked, page: pageNo };
+  }
+
+  /**
+   * Locks a scale onto the sheet on screen.
+   *
+   * One way in for both kinds - picked points and the printed note - so both
+   * are written to the tab, to the sheet's thumbnail and to the per-sheet
+   * record that is saved with the job. Confirm used to lock the tab only,
+   * which is why a confirmed scale was gone the next time the sheet opened.
+   */
+  function commitScale(puf: number, label: string, source: "sheet" | "points", checked: boolean) {
+    if (!(puf > 0)) return;
+    const saved: SavedScale = { pageUnitsPerFoot: puf, label, source, checked };
+    const locked = lockedFrom(saved, currentPageNo);
+    setScale(locked);
+    setPageScales(prev=>({ ...prev, [currentPageNo]: saved }));
+    setExtractedPages(prev=>prev.map(pg=>
+      pg.pageNumber===currentPageNo ? { ...pg, scale: locked } : pg));
+  }
+
+  /** Lets go of the scale on this sheet, so it can be set again. */
+  function releaseScale() {
+    endScaleCheck();
+    /* Back to what the sheet itself offers, if it printed a scale. */
+    const guess = sheetGuesses.find(g=>g.pageNumber===currentPageNo&&g.pageUnitsPerFootHint);
+    const offer: ScaleState = guess?.pageUnitsPerFootHint
+      ? { ...DEFAULT_SCALE, label: guess.scaleLabel, fromSheet: true, source: "sheet", page: currentPageNo,
+          pageUnitsPerFoot: guess.pageUnitsPerFootHint * RENDER_SCALE }
+      : { ...DEFAULT_SCALE };
+    setPageScales(prev=>{ const next = { ...prev }; delete next[currentPageNo]; return next; });
+    setExtractedPages(prev=>prev.map(pg=>
+      pg.pageNumber===currentPageNo ? { ...pg, scale: offer } : pg));
+    setScale(offer);
+  }
+
+  /** Puts one typed height on every swiped face. Each box can still be changed after. */
+  function applyHeightToAll() {
+    const ft = parseFeetInches(heightForAll);
+    if (!Number.isFinite(ft) || !(ft > 0)) return;
+    const ids = highlights.filter(h=>h.lf>0).map(h=>h.id);
+    setHighlights(prev=>prev.map(row=>row.lf>0 ? { ...row, heightFt: ft } : row));
+    setHeightDrafts(prev=>{ const next = { ...prev }; for (const id of ids) next[id] = heightForAll; return next; });
+  }
+
+  function endScaleCheck() {
+    setCheckMode(false); setCheckFrom(null); setCheckTo(null);
+    setCheckSpan(null); setCheckInput(""); setCheckFail(null);
+  }
+
+  /**
+   * Proves the scale against a dimension the sheet prints.
+   *
+   * A printed scale is only true if the PDF is at the size it was drawn to.
+   * Sheet size catches most reduced sets; this catches the rest, and takes
+   * one measurement.
+   */
+  function judgeScaleCheck() {
+    if (!checkSpan || !scale.pageUnitsPerFoot) return;
+    const says = parseFeetInches(checkInput);
+    if (!says || says <= 0) return;
+    const px = Math.hypot(checkSpan.b.x-checkSpan.a.x, checkSpan.b.y-checkSpan.a.y);
+    const reads = px / scale.pageUnitsPerFoot;
+    if (Math.abs(reads - says) / says <= SCALE_CHECK_TOLERANCE) {
+      commitScale(scale.pageUnitsPerFoot, scale.label, scale.source ?? "sheet", true);
+      endScaleCheck();
+      return;
+    }
+    setCheckFail({ reads, says });
+  }
+
+  /** The check missed: the measured dimension becomes the scale. */
+  function adoptCheckAsScale() {
+    if (!checkSpan || !checkFail) return;
+    const px = Math.hypot(checkSpan.b.x-checkSpan.a.x, checkSpan.b.y-checkSpan.a.y);
+    commitScale(px / checkFail.says, checkInput, "points", true);
+    endScaleCheck();
+  }
+
+  /** The sheet on screen looks like a reduced print of a larger drawing. */
+  const reducedSheet = pageInches ? Math.min(pageInches.w, pageInches.h) < FULL_SIZE_SHORT_SIDE_IN : false;
+  const sheetSizeLabel = pageInches ? `${Math.round(Math.min(pageInches.w, pageInches.h))}x${Math.round(Math.max(pageInches.w, pageInches.h))}` : "";
+
+  /** What is known about the scale of a given sheet, best source first. */
+  function knownScaleFor(pageNo: number): ScaleState | null {
+    const saved = pageScales[pageNo];
+    if (saved) return lockedFrom(saved, pageNo);
+    const taken = extractedPages.find(pg=>pg.pageNumber===pageNo&&(pg.scale?.locked||pg.scale?.fromSheet));
+    if (taken) return { ...taken.scale, page: pageNo };
+    const guess = sheetGuesses.find(g=>g.pageNumber===pageNo&&g.pageUnitsPerFootHint);
+    if (guess?.pageUnitsPerFootHint) {
+      return { ...DEFAULT_SCALE, label: guess.scaleLabel, fromSheet: true, source: "sheet", page: pageNo,
+               pageUnitsPerFoot: guess.pageUnitsPerFootHint * RENDER_SCALE };
+    }
+    return null;
+  }
+
+  /*
+   * The sheet on screen brings its scale to whichever tab is open.
+   *
+   * It used to arrive only on a click of the sheet's thumbnail. Switch tabs
+   * with the sheet already up, or step to it with the arrows, and the tab sat
+   * at "no scale" with the answer printed on the drawing in front of it.
+   *
+   * Keyed on what is known rather than on the scale itself, so unlocking or
+   * choosing to pick two points is not undone the moment it happens.
+   */
+  const knownHere = viewerUrl ? knownScaleFor(currentPageNo) : null;
+  const knownKey = `${activeTab}|${currentPageNo}|${knownHere ? `${knownHere.locked?"L":"S"}${knownHere.pageUnitsPerFoot}` : "-"}`;
+  useEffect(() => {
+    if (!knownHere) return;
+    setTabScales(prev=>{
+      const cur = prev[activeTab];
+      if (cur.pickingPoint || cur.point1) return prev;
+      if (cur.pageUnitsPerFoot===knownHere.pageUnitsPerFoot && cur.locked===knownHere.locked) return prev;
+      if (knownHere.locked) return { ...prev, [activeTab]: knownHere };
+      /* Only an offer. It does not displace a scale somebody locked, unless
+         that scale was locked on a different sheet. */
+      if (cur.locked && (cur.page===undefined || cur.page===currentPageNo)) return prev;
+      return { ...prev, [activeTab]: knownHere };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [knownKey]);
+
+  /* The sheet's true size, to tell a full-size sheet from a reduced print. */
+  useEffect(() => {
+    let cancelled = false;
+    if (!pdfDoc || !currentPageNo) { setPageInches(null); return; }
+    (async () => {
+      try {
+        const page = await pdfDoc.getPage(currentPageNo);
+        const view = page.getViewport({ scale: 1 });
+        if (!cancelled) setPageInches({ w: view.width / 72, h: view.height / 72 });
+      } catch { if (!cancelled) setPageInches(null); }
+    })();
+    return () => { cancelled = true; };
+  }, [pdfDoc, currentPageNo]);
+
+  /* A check belongs to the sheet it was started on. */
+  useEffect(() => { endScaleCheck(); }, [currentPageNo, activeTab]);
+
+  /** What is written to the job: one figure for the pages that read one, and the detail behind it. */
+  function scaleRecord(primary: number | null | undefined) {
+    if (!primary || primary <= 0) return null;
+    const slim = (s: ScaleState) => s.locked && (s.pageUnitsPerFoot ?? 0) > 0
+      ? { pageUnitsPerFoot: s.pageUnitsPerFoot, label: s.label, source: s.source, checked: s.checked, page: s.page, stale: s.stale }
+      : null;
+    return { pageUnitsPerFoot: primary, v: 2, tabs: { floor: slim(tabScales.floor), elevation: slim(tabScales.elevation) }, pages: pageScales };
+  }
 
   /**
    * Screen position to page position.
@@ -1045,8 +1350,42 @@ export default function TakeoffWorkspaceAdvancedPage() {
     };
   }
 
+  /*
+   * Where a traced click lands.
+   *
+   * It used to be squared to the last point whenever it fell within five
+   * degrees of level or plumb, with no limit on how far that moved it - on a
+   * long wall that is several feet, and on a wall that really does run a few
+   * degrees off square it was simply wrong. The point went somewhere other
+   * than the click, and nothing showed it beforehand.
+   *
+   * Now, in order: a corner or reference point the marker is showing wins;
+   * otherwise the click is squared only when it is within two degrees AND
+   * the correction is a few pixels on screen - a hand's wobble, not a wall's
+   * angle; otherwise it lands exactly where it was clicked. Alt held down
+   * turns all of it off.
+   */
+  const TRACE_SQUARE_DEGREES = 2;
+  const TRACE_SQUARE_PIXELS = 8;
+
+  function placeTracePoint(raw: Pt, previous: Pt | undefined, free: boolean): Pt {
+    if (free) return raw;
+    const caught = snapPoint(raw);
+    if (caught.kind) return caught.pt;
+    if (!previous) return raw;
+    const dx = raw.x - previous.x, dy = raw.y - previous.y;
+    if (dx === 0 && dy === 0) return raw;
+    const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
+    const square = Math.round(angle / 90) * 90;
+    if (Math.abs(angle - square) > TRACE_SQUARE_DEGREES) return raw;
+    const horizontal = square === 0 || Math.abs(square) === 180;
+    const shift = horizontal ? Math.abs(dy) : Math.abs(dx);
+    if (shift > TRACE_SQUARE_PIXELS / Math.max(viewerZoom, 0.05)) return raw;
+    return horizontal ? { ...raw, y: previous.y } : { ...raw, x: previous.x };
+  }
+
   function snapPoint(pt: Pt, excludeLevelId?: string): { pt: Pt; kind: "ref" | "corner" | null } {
-    const radius = 12 / Math.max(viewerZoom, 0.05); // constant on screen
+    const radius = 8 / Math.max(viewerZoom, 0.05); // constant on screen
     let best: { pt: Pt; kind: "ref" | "corner"; dist: number } | null = null;
 
     const consider = (candidate: Pt, kind: "ref" | "corner") => {
@@ -1063,6 +1402,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
       if (lvl.refPoint) consider(lvl.refPoint, "ref");
     });
     floorLevels.forEach((lvl) => lvl.tracePoints.forEach((p) => consider(p, "corner")));
+    floorLevels.forEach((lvl) => lvl.portions.forEach((part) => part.forEach((p) => consider(p, "corner"))));
 
     return best ? { pt: best.pt, kind: best.kind } : { pt, kind: null };
   }
@@ -1086,9 +1426,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     const px=Math.sqrt(dx*dx+dy*dy);
     const ft=parseFeetInches(scale.measurementInput);
     if (!ft||ft<=0) return;
-    const locked = { locked:true, pageUnitsPerFoot:px/ft, label:scale.measurementInput,
-                     pickingPoint:null as null, point1:null, point2:null, fromSheet:false };
-    setScale(locked);
+    commitScale(px/ft, scale.measurementInput, "points", true);
     /*
      * The scale belongs to the sheet it was measured on.
      *
@@ -1098,8 +1436,6 @@ export default function TakeoffWorkspaceAdvancedPage() {
      * say so. Written back onto the page it was taken from, and picked up
      * again whenever that page is reopened.
      */
-    setExtractedPages(prev=>prev.map(pg=>
-      pg.pageNumber===currentPageNo ? { ...pg, scale:{ ...pg.scale, ...locked } } : pg));
   }
 
   // -- Elevation grip helpers -------------------------------------------------
@@ -1164,12 +1500,71 @@ export default function TakeoffWorkspaceAdvancedPage() {
    * The copy is taken once and is editable afterwards - a live link would mean
    * changing one floor silently changed another.
    */
+  /** A level's footage: the outline being worked, if it is closed, and every finished portion. */
+  function levelFeet(portions: Pt[][], current: Pt[] | null): number {
+    const puf = tabScales.floor.pageUnitsPerFoot;
+    if (!puf) return 0;
+    const all = [...portions, ...(current && current.length >= 3 ? [current] : [])];
+    return parseFloat(all.reduce((sum, part) => sum + calcPerimeterFt(part, puf), 0).toFixed(2));
+  }
+
+  /** Sets the closed outline aside as a finished portion and starts another on the same level. */
+  function addPortion(levelId: string) {
+    setActiveLevel(levelId);
+    setFloorLevels(prev=>prev.map(l=>{
+      if (l.id!==levelId || !l.traceClosed || l.tracePoints.length<3) return l;
+      const portions = [...l.portions, l.tracePoints];
+      return { ...l, portions, tracePoints: [], traceClosed: false, traceMode: true, stored: false,
+               linealFeet: levelFeet(portions, null) };
+    }));
+  }
+
+  function removePortion(levelId: string, index: number) {
+    setFloorLevels(prev=>prev.map(l=>{
+      if (l.id!==levelId) return l;
+      const portions = l.portions.filter((_, i)=>i!==index);
+      return { ...l, portions, stored: false, linealFeet: levelFeet(portions, l.traceClosed ? l.tracePoints : null) };
+    }));
+  }
+
+  /**
+   * The rows a set of levels is saved as.
+   *
+   * One row per level, as before, and one more for each extra portion. The
+   * level's own row carries its largest outline and the level's whole
+   * footage; a portion's row carries its own outline and names the row it
+   * belongs to. Everything downstream that reads one outline per level keeps
+   * working, and Set Scaffold lays the extra portions out as runs of their own.
+   */
+  function overlayRowsFor(levels: FloorLevel[]) {
+    const puf = tabScales.floor.pageUnitsPerFoot;
+    const feet = (pts: Pt[]) => (puf ? calcPerimeterFt(pts, puf) : 0);
+    return levels.flatMap((level, i) => {
+      const base = {
+        isKeyFloor: level.isKeyFloor, overlayType: "Level", level: level.levelName,
+        color: level.color, pageNumber: currentPageNo,
+        fromRoofPlan: Boolean(level.fromRoofPlan), refPoint: level.refPoint,
+      };
+      const closed = [...level.portions, ...(level.traceClosed && level.tracePoints.length >= 3 ? [level.tracePoints] : [])];
+      if (level.portions.length === 0 || closed.length === 0) {
+        return [{ ...base, id: i+1, points: level.tracePoints, closed: level.traceClosed,
+                  linealFeet: level.linealFeet, alignedPoints: level.tracePoints, portionOf: null as number | null }];
+      }
+      const ordered = closed.slice().sort((a, b) => feet(b) - feet(a));
+      return ordered.map((pts, k) => k === 0
+        ? { ...base, id: i+1, points: pts, closed: true, linealFeet: level.linealFeet, alignedPoints: pts, portionOf: null as number | null }
+        : { ...base, id: (i+1)*1000 + k, isKeyFloor: false, points: pts, closed: true,
+            linealFeet: parseFloat(feet(pts).toFixed(2)), alignedPoints: pts, portionOf: (i+1) as number | null });
+    });
+  }
+
   function duplicateOutline(fromId: string, toId: string) {
     const src = floorLevels.find(l => l.id === fromId);
     if (!src || src.tracePoints.length < 3) return;
     setFloorLevels(prev => prev.map(l => l.id === toId ? {
       ...l,
       tracePoints: src.tracePoints.map(p => ({ ...p })),
+      portions: src.portions.map(part => part.map(p => ({ ...p }))),
       traceClosed: src.traceClosed,
       traceMode: false,
       refPoint: src.refPoint ? { ...src.refPoint } : l.refPoint,
@@ -1264,6 +1659,14 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
     // Measuring is a read, not an edit, so it takes the click before any
     // mode that would change the drawing.
+    if (checkMode) {
+      if (checkSpan) return;
+      const snapped = snapPoint(pt).pt;
+      if (!checkFrom) { setCheckFrom(snapped); setCheckTo(null); return; }
+      setCheckSpan({ a: checkFrom, b: orthoSnap(checkFrom, snapped).pt });
+      setCheckFrom(null); setCheckTo(null);
+      return;
+    }
     if (measureMode) {
       const snapped = snapPoint(pt).pt;
       if (!measureFrom) { setMeasureFrom(snapped); setMeasureTo(null); return; }
@@ -1295,6 +1698,18 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
     // Reference-point pick takes priority over every other mode - one
     // click sets the anchor for that level and exits pick mode.
+    /*
+     * A reference point can be picked up and moved.
+     *
+     * Only with nothing else in hand, so a click near one while tracing or
+     * measuring still does what that tool does.
+     */
+    if (activeTab==="floor" && !refPickLevelId && !scale.pickingPoint && !gripMode
+        && !floorLevels.some(l=>l.traceMode&&!l.traceClosed)) {
+      const grab = 10 / Math.max(viewerZoom, 0.05);
+      const held = floorLevels.find(l=>l.refPoint && Math.hypot(l.refPoint.x-pt.x, l.refPoint.y-pt.y) <= grab);
+      if (held) { e.preventDefault(); setActiveLevel(held.id); setRefDragLevelId(held.id); return; }
+    }
     if (refPickLevelId) {
       const snapped = snapPoint(pt, refPickLevelId ?? undefined);
       setFloorLevels(prev=>prev.map(l=>l.id===refPickLevelId?{...l,refPoint:snapped.pt,stored:false}:l));
@@ -1311,8 +1726,9 @@ export default function TakeoffWorkspaceAdvancedPage() {
       /* Square to the point before it, which is the wall being followed. The
          first point of an outline has nothing to be square to. */
       const previous = lvl.tracePoints[lvl.tracePoints.length - 1];
-      const placed = previous ? orthoSnap(previous, pt).pt : pt;
+      const placed = placeTracePoint(pt, previous, e.altKey);
       setFloorLevels(prev=>prev.map(l=>l.id===activeLevel?{...l,tracePoints:[...l.tracePoints,placed]}:l));
+      setTracePreview(null);
       return;
     }
     if (gripMode) { setGripStart(pt); setGripCurrent(pt); return; }
@@ -1336,7 +1752,16 @@ export default function TakeoffWorkspaceAdvancedPage() {
      * constantly trying to land on a corner, nothing told you it was about
      * to snap. You found out after the click.
      */
-    if (refPickLevelId || measureMode || floorLevels.some(l=>l.traceMode)) {
+    if (refDragLevelId) {
+      const raw = getImgPt(e);
+      if (raw) {
+        const snapped = e.altKey ? { pt: raw, kind: null } : snapPoint(raw, refDragLevelId);
+        setSnapPreview(snapped.kind ? { pt: snapped.pt, kind: snapped.kind } : null);
+        setFloorLevels(prev=>prev.map(l=>l.id===refDragLevelId?{...l,refPoint:snapped.pt,stored:false}:l));
+      }
+      return;
+    }
+    if (refPickLevelId || measureMode || checkMode || floorLevels.some(l=>l.traceMode)) {
       const raw = getImgPt(e);
       if (raw) {
         const snapped = snapPoint(raw, refPickLevelId ?? undefined);
@@ -1344,9 +1769,16 @@ export default function TakeoffWorkspaceAdvancedPage() {
         /* Ground to top of wall is a plumb line, so the second point
            straightens itself the same way drawn work does. */
         if (measureMode && measureFrom) setMeasureTo(orthoSnap(measureFrom, snapped.pt).pt);
+        if (checkMode && checkFrom && !checkSpan) setCheckTo(orthoSnap(checkFrom, snapped.pt).pt);
+        const tracing = floorLevels.find(l=>l.id===activeLevel&&l.traceMode&&!l.traceClosed);
+        if (tracing && !refPickLevelId && !measureMode && !checkMode) {
+          setTracePreview(placeTracePoint(raw, tracing.tracePoints[tracing.tracePoints.length - 1], e.altKey));
+          if (e.altKey) setSnapPreview(null);
+        } else if (tracePreview) setTracePreview(null);
       }
-    } else if (snapPreview) {
-      setSnapPreview(null);
+    } else {
+      if (snapPreview) setSnapPreview(null);
+      if (tracePreview) setTracePreview(null);
     }
     if (!gripMode||!gripStart) return;
     const pt=getImgPt(e); if(pt) setGripCurrent(pt);
@@ -1386,6 +1818,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
   }
 
   function handleViewerMouseUp(e:React.MouseEvent<HTMLDivElement>) {
+    if (refDragLevelId) { setRefDragLevelId(null); setSnapPreview(null); return; }
     if (!gripMode||!gripStart||!gripCurrent) return;
     const puf=tabScales.elevation.pageUnitsPerFoot;
     if (!puf||puf<=0) { setGripStart(null); setGripCurrent(null); return; }
@@ -1445,8 +1878,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     const lvl=floorLevels.find(l=>l.id===activeLevel);
     if(lvl?.traceMode&&lvl.tracePoints.length>=3) {
       e.preventDefault();
-      const puf=tabScales.floor.pageUnitsPerFoot;
-      const lf=puf?calcPerimeterFt(lvl.tracePoints,puf):0;
+      const lf=levelFeet(lvl.portions, lvl.tracePoints);
       /* Marked at the moment it closes, from the sheet it was drawn over. */
       const roof=currentPageIsRoofPlan();
       setFloorLevels(prev=>prev.map(l=>l.id===activeLevel?{...l,traceClosed:true,traceMode:false,linealFeet:lf,fromRoofPlan:roof}:l));
@@ -1480,20 +1912,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
       const elev=getActiveElevation();
       const key=floorLevels.find(l=>l.isKeyFloor);
       const lf=key?.linealFeet||0;
-      const rawRows=floorLevels.map((level,i)=>({
-        id: i+1,
-        isKeyFloor: level.isKeyFloor,
-        overlayType: "Level",
-        level: level.levelName,
-        points: level.tracePoints,
-        closed: level.traceClosed,
-        linealFeet: level.linealFeet,
-        color: level.color,
-        pageNumber: currentPageNo,
-        fromRoofPlan: Boolean(level.fromRoofPlan),
-        refPoint: level.refPoint,
-        alignedPoints: level.tracePoints,
-      }));
+      const rawRows=overlayRowsFor(floorLevels);
       // Shift every level so its reference point coincides with the
       // anchor level's - this is what makes floors traced on different
       // pages stack into one correct building.
@@ -1502,8 +1921,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
       const keyPts = keyRow?.alignedPoints ?? [];
       const puf=tabScales.floor.pageUnitsPerFoot;
       saveActiveElevation({ ...elev, linearFeet:lf,
-        scale:puf?{ pageUnitsPerFoot:puf }:elev.scale,
-        overlayGeometry:{ ...(elev.overlayGeometry??{ elevationName:elev.elevationName, levelName:"Main Level", tracedPerimeter:[], overlayPoints:[], wallSegments:[], referencePoints:[], elevationPoints:[], elevationRefs:[], elevationHeights:[], scale:null }), fullOverlayRows:rows, tracedPerimeter:keyPts, overlayPoints:keyPts, scale:puf?{ pageUnitsPerFoot:puf }:null },
+        scale:scaleRecord(puf) ?? elev.scale,
+        overlayGeometry:{ ...(elev.overlayGeometry??{ elevationName:elev.elevationName, levelName:"Main Level", tracedPerimeter:[], overlayPoints:[], wallSegments:[], referencePoints:[], elevationPoints:[], elevationRefs:[], elevationHeights:[], scale:null }), fullOverlayRows:rows, tracedPerimeter:keyPts, overlayPoints:keyPts, scale:scaleRecord(puf) },
       });
       setOverlayStored(true);
       setFloorLevels(prev=>prev.map(l=>({...l,stored:true})));
@@ -1631,7 +2050,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
         wallHeight:hasHighlights
           ? parseFloat((highlightTotals.heightSum / highlightTotals.lf).toFixed(1))
           : src.find(e=>e.direction==="North")?.areas.filter(a=>a.heightFt>0).reduce((s,a,_,arr)=>s+a.heightFt/arr.length,0)||elev.wallHeight,
-        overlayGeometry:{ ...existing, elevationHeights, projectNorthDeg, scale:puf?{ pageUnitsPerFoot:puf }:existing.scale },
+        overlayGeometry:{ ...existing, elevationHeights, projectNorthDeg, scale:scaleRecord(tabScales.floor.pageUnitsPerFoot || puf) ?? existing.scale },
         /*
          * Courtyards counted in with the rest. They are gripped like any other
          * face, and leaving them out priced a building with a light well short
@@ -1805,7 +2224,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     setFloorLevels([{
       id: "lvl-1", levelName: "Level 1", isKeyFloor: true, linealFeet: 0,
       color: LEVEL_COLORS[0], tracePoints: [], traceClosed: false,
-      traceMode: false, stored: false, refPoint: null,
+      traceMode: false, stored: false, refPoint: null, portions: [],
     }]);
     setElevData(makeElevData(ELEVATION_DIRS));
     setHighlights([]); setHighlightElev([]); setHighlightMode(false);
@@ -1886,6 +2305,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
   const drawingArmed =
     highlightMode ||
     measureMode ||
+    checkMode ||
     gripMode ||
     refPickLevelId !== null ||
     Boolean(scale.pickingPoint) ||
@@ -1905,12 +2325,21 @@ export default function TakeoffWorkspaceAdvancedPage() {
     if (depthTab === "quick-bid" || readsItHidden) return null;
     const flags: KorbanGuidanceFlag[] = [];
 
+    if (scale.locked && scale.stale) {
+      flags.push({ tone:"warn", text:"This job's scale was read off the sheet before a correction and measures long. Set it again, and re-check lengths taken with it." });
+    } else if (scale.locked && scale.source==="sheet" && !scale.checked) {
+      flags.push({ tone:"note", text:"Scale is the sheet's printed one, not checked. One known dimension proves it." });
+    }
+    if (!scale.locked && scale.fromSheet && reducedSheet && viewerUrl) {
+      flags.push({ tone:"warn", text:`Sheet is ${sheetSizeLabel} - looks like a reduced print. Its printed scale will not hold. Pick two points.` });
+    }
+
     if (depthTab === "full-bid") {
       const swiped = highlights.filter(h=>h.lf>0);
       const ungripped = swiped.filter(h=>h.heightFt<=0);
       const faceGroups = groupStrokesByFace(highlights);
 
-      if (scale.fromSheet && !scale.locked && viewerUrl) {
+      if (scale.fromSheet && !scale.locked && viewerUrl && !reducedSheet) {
         flags.push({ tone:"warn", text:`Scale came off the sheet - ${scale.label}. Confirm it, or measure a wall you know.` });
       } else if (!scale.locked && viewerUrl) {
         flags.push({ tone:"warn", text:"Scale not locked. Nothing measured counts yet." });
@@ -2427,6 +2856,19 @@ export default function TakeoffWorkspaceAdvancedPage() {
             <p className="text-[9px] font-bold uppercase tracking-[0.2em] text-zinc-500">
               {depthTab==="full-bid"&&activeTab==="floor" ? "Project Plans" : TAB_TAGS[activeTab]}
             </p>
+            {tabPages.length>1&&(
+              <button
+                onClick={()=>{
+                  const gone = new Set(tabPages.map(pg=>pg.id));
+                  writeDroppedSheets(getActiveProject()?.projectId, prev=>[...prev, ...tabPages.map(pg=>sheetKey(pg.tag, pg.pageNumber))]);
+                  setExtractedPages(prev=>prev.filter(pg=>!gone.has(pg.id)));
+                  if (sheetGuesses.length>0) setSheetIndexOpen(true);
+                }}
+                title="Drop every sheet on this tab. They stay in the sheet list to take back."
+                className="mt-1 font-mono text-[8px] uppercase tracking-[0.12em] text-zinc-600 hover:text-red-400">
+                Clear all
+              </button>
+            )}
           </div>
           {tabPages.length===0?(
             <div className="flex-1 flex items-center justify-center p-3">
@@ -2445,7 +2887,13 @@ export default function TakeoffWorkspaceAdvancedPage() {
                       {pg.scale.locked&&<span className="text-[7px] text-orange-400">[lock]</span>}
                     </div>
                   </div>
-                  <button onClick={()=>setExtractedPages(prev=>prev.filter(p=>p.id!==pg.id))} className="absolute top-1 right-1 hidden group-hover:flex h-4 w-4 items-center justify-center rounded-full bg-zinc-900 text-[8px] text-zinc-500 hover:text-red-400">&times;</button>
+                  <button
+                    onClick={()=>{
+                      writeDroppedSheets(getActiveProject()?.projectId, prev=>[...prev, sheetKey(pg.tag, pg.pageNumber)]);
+                      setExtractedPages(prev=>prev.filter(p=>p.id!==pg.id));
+                    }}
+                    title="Drop this sheet. It stays in the sheet list to take back."
+                    className="absolute top-1.5 right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900 text-[10px] leading-none text-zinc-400 hover:border-red-400/60 hover:text-red-400">&times;</button>
                 </div>
               ))}
             </div>
@@ -2675,7 +3123,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
               * of wall, to get the height he is about to type.
               */}
             <button
-              onClick={()=>{ setMeasureMode(m=>!m); setMeasureFrom(null); setMeasureTo(null); }}
+              onClick={()=>{ endScaleCheck(); setMeasureMode(m=>!m); setMeasureFrom(null); setMeasureTo(null); }}
               disabled={!scale.locked}
               title={scale.locked
                 ? (activeStroke ? `Measure, and it fills ${strokeDisplayName(activeStroke)}` : "Measure between two points")
@@ -2710,14 +3158,33 @@ export default function TakeoffWorkspaceAdvancedPage() {
                   * two-point pick is still right there for when it looks
                   * wrong.
                   */}
-                {scale.fromSheet&&!scale.locked&&scale.pageUnitsPerFoot&&!scale.pickingPoint&&(
+                {scale.fromSheet&&!scale.locked&&scale.pageUnitsPerFoot&&!scale.pickingPoint&&reducedSheet&&(
+                  <div className="flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/[0.07] px-2 py-1"
+                    title="A printed scale only holds on a sheet at the size it was drawn. This one looks reduced.">
+                    <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-red-300/90">
+                      {sheetSizeLabel} sheet &mdash; reduced, {scale.label} will not hold
+                    </span>
+                    <button
+                      onClick={()=>setScale({...DEFAULT_SCALE,pickingPoint:1})}
+                      className="rounded border border-red-500/50 bg-red-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-red-200 hover:bg-red-500/25">
+                      PICK TWO POINTS
+                    </button>
+                  </div>
+                )}
+                {scale.fromSheet&&!scale.locked&&scale.pageUnitsPerFoot&&!scale.pickingPoint&&!reducedSheet&&(
                   <div className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/[0.07] px-2 py-1">
                     <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-amber-300/80">
                       sheet reads
                     </span>
                     <span className="font-mono text-[10px] font-bold text-amber-200">{scale.label}</span>
                     <button
-                      onClick={()=>setScale({locked:true,fromSheet:false})}
+                      onClick={()=>{
+                        if (!scale.pageUnitsPerFoot) return;
+                        commitScale(scale.pageUnitsPerFoot, scale.label, "sheet", false);
+                        /* Straight into the check: one dimension proves it. */
+                        setMeasureMode(false); setMeasureFrom(null); setMeasureTo(null);
+                        setCheckMode(true);
+                      }}
                       className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-200 hover:bg-amber-500/25">
                       CONFIRM
                     </button>
@@ -2746,8 +3213,77 @@ export default function TakeoffWorkspaceAdvancedPage() {
                 <div className="flex items-center gap-1 rounded-lg border border-orange-500/40 bg-orange-500/5 px-2.5 py-1.5" style={{boxShadow:"0 0 10px rgba(249,115,22,0.2)"}}>
                   <span className="text-[10px] text-orange-500">[lock]</span>
                   <span className="text-[10px] font-mono text-orange-300 font-bold">{scale.label}</span>
+                  {scale.checked&&!scale.stale&&(
+                    <span className="font-mono text-[8px] uppercase tracking-[0.1em] text-emerald-400/90"
+                      title={scale.source==="sheet"?"Printed scale, proven against a dimension on the sheet":"Set from a measured dimension"}>checked</span>
+                  )}
                 </div>
-                <button onClick={()=>setScale({locked:false,point1:null,point2:null,pickingPoint:null})} className="rounded-lg border border-zinc-700 px-2 py-1.5 text-[9px] text-zinc-500 hover:text-white">Unlock</button>
+                {scale.stale&&(
+                  <div className="flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/[0.07] px-2 py-1"
+                    title="Saved before a correction to printed scales. It measures long.">
+                    <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-red-300/90">re-confirm scale</span>
+                    <button onClick={releaseScale}
+                      className="rounded border border-red-500/50 bg-red-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-red-200 hover:bg-red-500/25">
+                      SET AGAIN
+                    </button>
+                  </div>
+                )}
+                {!scale.stale&&scale.source==="sheet"&&!scale.checked&&!checkMode&&(
+                  <div className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/[0.07] px-2 py-1">
+                    <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-amber-300/80">not checked</span>
+                    <button
+                      onClick={()=>{ setMeasureMode(false); setMeasureFrom(null); setMeasureTo(null); setCheckMode(true); }}
+                      title="Click both ends of a dimension you can read on the sheet"
+                      className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-200 hover:bg-amber-500/25">
+                      CHECK
+                    </button>
+                  </div>
+                )}
+                {checkMode&&!checkSpan&&(
+                  <div className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/[0.07] px-2 py-1">
+                    <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-amber-200">
+                      {checkFrom ? "check \u2014 other end of the dimension" : "check \u2014 click one end of a known dimension"}
+                    </span>
+                    <button onClick={endScaleCheck}
+                      className="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[9px] text-zinc-500 hover:text-zinc-200">
+                      SKIP
+                    </button>
+                  </div>
+                )}
+                {checkMode&&checkSpan&&!checkFail&&(
+                  <div className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/[0.07] px-2 py-1">
+                    <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-amber-300/80">sheet says</span>
+                    <input autoFocus value={checkInput} onChange={e=>setCheckInput(e.target.value)}
+                      onKeyDown={e=>{ if(e.key==="Enter") judgeScaleCheck(); }}
+                      placeholder="e.g. 48'"
+                      className="w-16 rounded border border-amber-500/50 bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-amber-200 outline-none focus:border-amber-400"/>
+                    <button onClick={judgeScaleCheck}
+                      className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-200 hover:bg-amber-500/25">
+                      CHECK
+                    </button>
+                    <button onClick={endScaleCheck}
+                      className="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[9px] text-zinc-500 hover:text-zinc-200">
+                      CANCEL
+                    </button>
+                  </div>
+                )}
+                {checkMode&&checkSpan&&checkFail&&(
+                  <div className="flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/[0.07] px-2 py-1">
+                    <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-red-300/90">
+                      Korban reads {checkFail.reads.toFixed(2)}&apos;, sheet says {checkFail.says.toFixed(2)}&apos;
+                    </span>
+                    <button onClick={adoptCheckAsScale}
+                      title="Set the scale from the dimension you just measured"
+                      className="rounded border border-red-500/50 bg-red-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-red-200 hover:bg-red-500/25">
+                      USE THIS DIMENSION
+                    </button>
+                    <button onClick={()=>{ setCheckSpan(null); setCheckFail(null); setCheckInput(""); }}
+                      className="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[9px] text-zinc-500 hover:text-zinc-200">
+                      RE-PICK
+                    </button>
+                  </div>
+                )}
+                <button onClick={releaseScale} className="rounded-lg border border-zinc-700 px-2 py-1.5 text-[9px] text-zinc-500 hover:text-white">Unlock</button>
               </div>
             )}
 
@@ -3047,12 +3583,37 @@ export default function TakeoffWorkspaceAdvancedPage() {
                             carries the overhang, not the wall at grade - so it
                             draws dashed wherever it is drawn, the way a
                             drafter would put it on paper. */}
+                        {lvl.portions.map((part,k)=>{
+                          const cx = part.reduce((n,p)=>n+p.x,0)/part.length, cy = part.reduce((n,p)=>n+p.y,0)/part.length;
+                          return (
+                            <g key={`part-${k}`}>
+                              <polygon points={part.map(p=>`${p.x},${p.y}`).join(" ")}
+                                fill={lvl.fromRoofPlan?"none":"rgba(249,115,22,0.08)"}
+                                stroke={lvl.color} strokeWidth={1.5*mk}
+                                strokeDasharray={lvl.fromRoofPlan?`${9*mk},${5*mk}`:"none"}/>
+                              <text x={cx} y={cy} textAnchor="middle" fontSize={10*mk} fill={lvl.color}
+                                fontFamily="monospace" fontWeight="bold" opacity="0.8">{String.fromCharCode(65+k)}</text>
+                            </g>
+                          );
+                        })}
                         {lvl.tracePoints.length>=2&&(
                           <polyline points={pts.map(p=>`${p.x},${p.y}`).join(" ")}
                             fill={lvl.traceClosed&&!lvl.fromRoofPlan?"rgba(249,115,22,0.08)":"none"}
                             stroke={lvl.color} strokeWidth={1.5*mk}
                             strokeDasharray={lvl.fromRoofPlan?`${9*mk},${5*mk}`:lvl.traceClosed?"none":`${4*mk},${3*mk}`}/>
                         )}
+                        {/* The next point, before it is clicked: a line from the
+                            last one to exactly where this one will land. */}
+                        {lvl.id===activeLevel&&lvl.traceMode&&!lvl.traceClosed&&tracePreview&&(()=>{
+                          const last = lvl.tracePoints[lvl.tracePoints.length-1];
+                          return (
+                            <g key="next" pointerEvents="none">
+                              {last&&<line x1={last.x} y1={last.y} x2={tracePreview.x} y2={tracePreview.y}
+                                stroke={lvl.color} strokeWidth={1*mk} strokeDasharray={`${3*mk},${3*mk}`} opacity="0.7"/>}
+                              <circle cx={tracePreview.x} cy={tracePreview.y} r={2.5*mk} fill="none" stroke={lvl.color} strokeWidth={1*mk}/>
+                            </g>
+                          );
+                        })()}
                         {lvl.id===activeLevel&&lvl.tracePoints.map((pt,i)=>(
                           <g key={i}>
                             <circle cx={pt.x} cy={pt.y} r={2.5*mk} fill={lvl.color} opacity="0.9"/>
@@ -3133,7 +3694,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                   {/* Snap target. A reference point reads as a ring, a trace
                       corner as a square, so it is never ambiguous which one
                       caught the cursor. */}
-                  {snapPreview&&(refPickLevelId||measureMode||floorLevels.some(l=>l.traceMode))&&(()=>{ const mk=1/viewerZoom; const {x,y}=snapPreview.pt; return snapPreview.kind==="ref"?(
+                  {snapPreview&&(refPickLevelId||refDragLevelId||measureMode||floorLevels.some(l=>l.traceMode))&&(()=>{ const mk=1/viewerZoom; const {x,y}=snapPreview.pt; return snapPreview.kind==="ref"?(
                     <g key="snap">
                       {/* A ring that breathes, so the snap reads as live
                           rather than as one more mark on a busy sheet. */}
@@ -3172,6 +3733,23 @@ export default function TakeoffWorkspaceAdvancedPage() {
                         <text x={(measureFrom.x+measureTo.x)/2} y={(measureFrom.y+measureTo.y)/2-6*mk} textAnchor="middle"
                           fontSize={11*mk} fill="#22d3ee" fontFamily="monospace" fontWeight="bold"
                           stroke="#000" strokeWidth={3*mk} paintOrder="stroke">{ft.toFixed(2)}&apos;</text>
+                      </g>
+                    );})()}
+
+                  {checkMode&&(()=>{ const mk=1/viewerZoom;
+                    const a = checkSpan?.a ?? checkFrom, b = checkSpan?.b ?? checkTo;
+                    if (!a) return null;
+                    const ft = b && scale.pageUnitsPerFoot ? Math.hypot(b.x-a.x,b.y-a.y)/scale.pageUnitsPerFoot : 0;
+                    return (
+                      <g key="scale-check">
+                        <circle cx={a.x} cy={a.y} r={3*mk} fill="#fbbf24"/>
+                        {b&&<>
+                          <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="#fbbf24" strokeWidth={1.4*mk} strokeDasharray={`${4*mk},${3*mk}`}/>
+                          <circle cx={b.x} cy={b.y} r={3*mk} fill="#fbbf24"/>
+                          <text x={(a.x+b.x)/2} y={(a.y+b.y)/2-6*mk} textAnchor="middle"
+                            fontSize={11*mk} fill="#fbbf24" fontFamily="monospace" fontWeight="bold"
+                            stroke="#000" strokeWidth={3*mk} paintOrder="stroke">{ft.toFixed(2)}&apos;</text>
+                        </>}
                       </g>
                     );})()}
 
@@ -3336,14 +3914,35 @@ export default function TakeoffWorkspaceAdvancedPage() {
                       * Shown only once nothing is owed - it is a door, not a
                       * nag.
                       */}
+                    {/*
+                      * One height, every face.
+                      *
+                      * Most buildings are one height most of the way round.
+                      * Typed once and applied, with each box still there to
+                      * change the faces that differ.
+                      */}
+                    <div className="flex items-center gap-1">
+                      <input
+                        value={heightForAll}
+                        onChange={e=>setHeightForAll(e.target.value)}
+                        onKeyDown={e=>{ if(e.key==="Enter") applyHeightToAll(); }}
+                        placeholder="HEIGHT FOR ALL"
+                        className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 font-mono text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-orange-500/50"/>
+                      <button
+                        onClick={applyHeightToAll}
+                        disabled={!(parseFeetInches(heightForAll) > 0)}
+                        className="rounded border border-zinc-700 px-2 py-1 font-mono text-[9px] font-bold uppercase tracking-[0.08em] text-zinc-300 transition hover:border-orange-500/50 hover:text-orange-300 disabled:opacity-30">
+                        Apply to all
+                      </button>
+                    </div>
                     {owed===0&&(
                       <a
                         href="/set-scaffold-v2"
-                        onClick={()=>storeElevations()}
-                        className="block w-full rounded-lg bg-orange-500 px-3 py-2 text-center text-black transition hover:bg-orange-400">
-                        <span className="block text-[11px] font-bold">Complete Elevations</span>
+                        onClick={()=>{ storeElevations(); try{ setEstimateDepth(depthTab as EstimateDepth); }catch{} }}
+                        className="korban-guide-glow block w-full rounded-lg bg-orange-500 px-3 py-2 text-center text-black transition hover:bg-orange-400">
+                        <span className="block text-[11px] font-bold">Set Scaffold &rarr;</span>
                         <span className="block font-mono text-[9px] uppercase tracking-[0.1em] text-black/90">
-                          (set scaffold next)
+                          (heights done &mdash; next step)
                         </span>
                       </a>
                     )}
@@ -3618,7 +4217,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                         </span>
                         <button onClick={()=>{setActiveLevel(level.id);setRefPickLevelId(refPickLevelId===level.id?null:level.id);}}
                           className={`rounded-lg border px-2 py-0.5 text-[9px] font-bold transition ${refPickLevelId===level.id?"animate-pulse border-yellow-400/60 bg-yellow-400/10 text-yellow-300":"border-zinc-700 text-zinc-500 hover:border-yellow-400/40 hover:text-yellow-300"}`}>
-                          {refPickLevelId===level.id?"Click plan...":level.refPoint?"Redo":"Pick"}
+                          {refPickLevelId===level.id?"Click plan...":level.refPoint?"Move":"Pick"}
                         </button>
                         {level.refPoint&&(
                           <button onClick={()=>setFloorLevels(prev=>prev.map(l=>l.id===level.id?{...l,refPoint:null}:l))}
@@ -3722,14 +4321,13 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
                       {/* Start / Close / Store per level */}
                       <div className="flex gap-1.5" onClick={e=>e.stopPropagation()}>
-                        <button onClick={()=>{setActiveLevel(level.id);setFloorLevels(prev=>prev.map(l=>l.id===level.id?{...l,traceMode:true,tracePoints:[],traceClosed:false,stored:false,linealFeet:0}:l));}}
+                        <button onClick={()=>{setActiveLevel(level.id);setFloorLevels(prev=>prev.map(l=>l.id===level.id?{...l,traceMode:true,tracePoints:[],traceClosed:false,stored:false,linealFeet:levelFeet(l.portions,null)}:l));}}
                           className={`flex-1 rounded-lg border px-2 py-1.5 text-[9px] font-bold transition ${level.traceMode&&!level.traceClosed?"border-blue-500 bg-blue-500/15 text-blue-300":"border-zinc-700 text-zinc-500 hover:border-blue-500/40 hover:text-blue-300"}`}>
                           Start
                         </button>
                         <button onClick={()=>{
                           if(level.tracePoints.length>=3){
-                            const puf=tabScales.floor.pageUnitsPerFoot;
-                            const lf=puf?calcPerimeterFt(level.tracePoints,puf):0;
+                            const lf=levelFeet(level.portions, level.tracePoints);
                             setFloorLevels(prev=>prev.map(l=>l.id===level.id?{...l,traceClosed:true,traceMode:false,linealFeet:lf}:l));
                           }
                         }}
@@ -3744,6 +4342,42 @@ export default function TakeoffWorkspaceAdvancedPage() {
                         </button>
                       </div>
 
+                      {/*
+                        * Portions.
+                        *
+                        * A breezeway splits a floor into separate outlines
+                        * that are still one level. Each closes on its own;
+                        * the level's footage is all of them together.
+                        */}
+                      {(level.portions.length>0||level.traceClosed)&&(
+                        <div className="grid gap-1" onClick={e=>e.stopPropagation()}>
+                          {level.portions.length>0&&(<>
+                            {level.portions.map((part,k)=>(
+                              <div key={k} className="flex items-center justify-between gap-2 font-mono text-[9px] text-zinc-500">
+                                <span>Portion {String.fromCharCode(65+k)}</span>
+                                <span className="flex items-center gap-2">
+                                  <span className="text-zinc-400">{levelFeet([part], null)} LF</span>
+                                  <button onClick={()=>removePortion(level.id,k)} title="Remove this portion only"
+                                    className="text-zinc-600 hover:text-red-400">&times;</button>
+                                </span>
+                              </div>
+                            ))}
+                            <div className="flex items-center justify-between gap-2 font-mono text-[9px] text-zinc-500">
+                              <span>Portion {String.fromCharCode(65+level.portions.length)}</span>
+                              <span className="text-zinc-400">
+                                {level.traceClosed&&level.tracePoints.length>=3 ? `${levelFeet([level.tracePoints], null)} LF` : level.traceMode ? "tracing..." : "not traced"}
+                              </span>
+                            </div>
+                          </>)}
+                          <button onClick={()=>addPortion(level.id)}
+                            disabled={!level.traceClosed||level.tracePoints.length<3}
+                            title="This level has another separate outline, such as past a breezeway"
+                            className="w-full rounded-lg border border-zinc-700 px-2 py-1.5 text-[9px] font-bold text-zinc-400 transition hover:border-orange-500/40 hover:text-orange-300 disabled:opacity-30">
+                            + Add portion
+                          </button>
+                        </div>
+                      )}
+
                       {/* Undo Point - only while actively tracing this level */}
                       {level.traceMode&&!level.traceClosed&&level.tracePoints.length>0&&(
                         <button onClick={e=>{e.stopPropagation();setFloorLevels(prev=>prev.map(l=>l.id===level.id?{...l,tracePoints:l.tracePoints.slice(0,-1)}:l));}}
@@ -3751,12 +4385,15 @@ export default function TakeoffWorkspaceAdvancedPage() {
                           Undo Point ({level.tracePoints.length} placed)
                         </button>
                       )}
+                      {level.traceMode&&!level.traceClosed&&(
+                        <p className="font-mono text-[8px] uppercase tracking-[0.1em] text-zinc-600">Hold Alt to place a point with no snap</p>
+                      )}
                     </div>
                   );
                 })}
 
                 {depthTab!=="full-bid"&&(
-                <button onClick={()=>setFloorLevels(prev=>[...prev,{id:`lvl-${Date.now()}`,levelName:`Level ${prev.length+1}`,isKeyFloor:false,linealFeet:0,color:LEVEL_COLORS[prev.length%LEVEL_COLORS.length],tracePoints:[],traceClosed:false,traceMode:false,stored:false,refPoint:null}])}
+                <button onClick={()=>setFloorLevels(prev=>[...prev,{id:`lvl-${Date.now()}`,levelName:`Level ${prev.length+1}`,isKeyFloor:false,linealFeet:0,color:LEVEL_COLORS[prev.length%LEVEL_COLORS.length],tracePoints:[],traceClosed:false,traceMode:false,stored:false,refPoint:null,portions:[]}])}
                   className="w-full rounded-xl border border-dashed border-zinc-800 py-2 text-[10px] text-zinc-600 hover:border-zinc-600 hover:text-zinc-400 transition">
                   + Add Level
                 </button>
@@ -3776,11 +4413,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                   // Preview the ACTUAL aligned stacking, not raw traces -
                   // this is the visual confirmation that reference points
                   // are lining the floors up correctly.
-                  const previewRows = alignOverlayRows(floorLevels.map((l,i)=>({
-                    id:i+1, isKeyFloor:l.isKeyFloor, overlayType:"Level", level:l.levelName,
-                    points:l.tracePoints, closed:l.traceClosed, linealFeet:l.linealFeet,
-                    color:l.color, pageNumber:currentPageNo, refPoint:l.refPoint, alignedPoints:l.tracePoints,
-                  }))).filter(r=>r.alignedPoints.length>=2);
+                  const previewRows = alignOverlayRows(overlayRowsFor(floorLevels)).filter(r=>r.alignedPoints.length>=2);
                   if(!previewRows.length) return null;
                   const all = previewRows.flatMap(r=>r.alignedPoints);
                   const minX=Math.min(...all.map(p=>p.x)), maxX=Math.max(...all.map(p=>p.x));

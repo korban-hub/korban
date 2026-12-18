@@ -970,3 +970,87 @@ export function takePendingScopeDrop() { const d = pendingDrop; pendingDrop = nu
 let pendingOpen: string | null = null;
 export function setPendingScopeOpen(id: string) { pendingOpen = id; }
 export function takePendingScopeOpen() { const id = pendingOpen; pendingOpen = null; return id; }
+
+// ----------------------------------------------------------------------
+// Search
+// ----------------------------------------------------------------------
+//
+// The keyword list is what the office decided to look for ahead of time. This
+// is for the word nobody put on the list: typed on the page, found in the same
+// text the scrub read, and never saved anywhere.
+
+export type SearchHit = { page: number; sentence: string; start: number; end: number };
+
+const SEARCH_WINDOW = 110;
+
+/** Every sentence that holds the typed word or phrase, in page order. */
+export function searchPages(pages: PageText[], query: string, limit = 400): { hits: SearchHit[]; total: number } {
+  const words = query.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0 || query.trim().length < 2) return { hits: [], total: 0 };
+  /* Spaces in the phrase match any run of white space, because a line break
+     in the PDF lands as one. Everything else is taken literally. */
+  const pattern = new RegExp(words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("\\s+"), "i");
+  const hits: SearchHit[] = [];
+  let total = 0;
+  for (const page of pages) {
+    for (const sentence of splitSentences(page.text)) {
+      const m = pattern.exec(sentence);
+      if (!m) continue;
+      total += 1;
+      if (hits.length >= limit) continue;
+      const at = m.index;
+      const len = m[0].length;
+      if (sentence.length <= SEARCH_WINDOW * 2 + len) {
+        hits.push({ page: page.page, sentence, start: at, end: at + len });
+      } else {
+        const from = Math.max(0, at - SEARCH_WINDOW);
+        const to = Math.min(sentence.length, at + len + SEARCH_WINDOW);
+        const lead = from > 0 ? "…" : "";
+        const tail = to < sentence.length ? "…" : "";
+        hits.push({
+          page: page.page,
+          sentence: lead + sentence.slice(from, to) + tail,
+          start: lead.length + at - from,
+          end: lead.length + at - from + len,
+        });
+      }
+    }
+  }
+  return { hits, total };
+}
+
+// ----------------------------------------------------------------------
+// Standalone scrubs
+// ----------------------------------------------------------------------
+//
+// Scope Scrub opened from the menu belongs to no job. Its scrubs are kept on
+// this machine until one is added to a job.
+
+const STANDALONE_KEY = "korbanStandaloneScrubs";
+const STANDALONE_KEEP = 8;
+
+export function loadStandaloneScrubs(): ScopeScrubRecord[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(STANDALONE_KEY) ?? "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw.map(normalizeScrubRecord).filter((r): r is ScopeScrubRecord => Boolean(r));
+  } catch {
+    return [];
+  }
+}
+
+/** Returns false when the machine had no room, so the page can say so. */
+export function saveStandaloneScrubs(scrubs: ScopeScrubRecord[]): boolean {
+  if (typeof window === "undefined") return false;
+  let keep = scrubs.slice(0, STANDALONE_KEEP);
+  while (true) {
+    try {
+      window.localStorage.setItem(STANDALONE_KEY, JSON.stringify(keep));
+      return true;
+    } catch {
+      if (keep.length <= 1) return false;
+      keep = keep.slice(0, keep.length - 1);
+    }
+  }
+}

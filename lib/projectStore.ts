@@ -142,6 +142,12 @@ export type StoredFullOverlayRow = {
    * Falls back to a copy of `points` when no reference point is set.
    */
   alignedPoints: StoredPoint[];
+  /**
+   * Set on a row that is one more outline of another row's level - the far
+   * side of a breezeway, say. Holds that row's id. The level's own row has
+   * null, carries the level's largest outline and its whole footage.
+   */
+  portionOf?: number | null;
 };
 
 export type StoredElevationReference = {
@@ -1059,6 +1065,7 @@ function normalizeFullOverlayRow(value: unknown): StoredFullOverlayRow | null {
     // Older saved rows predate alignment — fall back to the raw outline
     // so nothing breaks; it just means that level isn't yet stackable.
     alignedPoints: alignedPoints.length ? alignedPoints : points,
+    portionOf: typeof value.portionOf === "number" ? value.portionOf : null,
   };
 }
 
@@ -2968,6 +2975,64 @@ export function clearEstimateDepth() {
   saveActiveProject(next);
 }
 
+/**
+ * A layout drawn in Design Space and sent to a Quick Bid.
+ *
+ * The Quick Bid normally works its counts out from sides typed in. A layout
+ * arrives already counted - every run set out leg by leg, edits included - so
+ * its frames and planks are the job's frames and planks, and the Quick Bid's
+ * part in it is the arithmetic that follows from them. Kept inside the
+ * elevation's quickBid record, which every tier snapshot already carries.
+ */
+export type QuickBidLayoutRun = {
+  label: string; lengthFt: number; heightFt: number; bayFt: number; widthFt: number;
+  legs: number; bays: number; frames: number; planks: number;
+};
+export type QuickBidLayout = {
+  draftId: string; name: string; sentAt: string;
+  runs: QuickBidLayoutRun[];
+  lengthFt: number; legs: number; bays: number; frames: number; planks: number;
+};
+
+/** The layout on an elevation, if it came from Design Space. Null for a typed Quick Bid. */
+export function quickBidLayoutOf(
+  elevation: { quickBid?: Record<string, unknown> | null } | null | undefined,
+): QuickBidLayout | null {
+  const layout = (elevation?.quickBid as { layout?: unknown } | null | undefined)?.layout;
+  if (!isRecord(layout) || !Array.isArray(layout.runs) || layout.runs.length === 0) return null;
+  if (!(asNumber(layout.frames, 0) > 0)) return null;
+  return layout as unknown as QuickBidLayout;
+}
+
+/**
+ * Puts a layout's own counts in place of counts worked out from its lengths.
+ *
+ * Frames, planks, legs and bays are the layout's. Everything that hangs off
+ * them - braces and rail by the bay, pins by the frame, a plate and a jack
+ * under each leg - is carried across in proportion, so the load list is
+ * complete and agrees with the drawing it came from.
+ */
+export function applyLayoutCounts<T extends {
+  bayCount: number; legCount: number; frameCount: number; plankCount: number;
+  crossBraceCount: number; guardrailCount: number; couplingPinCount: number;
+  basePlateCount: number; screwJackCount: number;
+}>(counts: T, layout: QuickBidLayout): T {
+  const perBay = counts.bayCount > 0 ? layout.bays / counts.bayCount : 1;
+  const perFrame = counts.frameCount > 0 ? layout.frames / counts.frameCount : 1;
+  return {
+    ...counts,
+    frameCount: layout.frames,
+    plankCount: layout.planks,
+    legCount: layout.legs,
+    bayCount: layout.bays,
+    crossBraceCount: Math.round(counts.crossBraceCount * perBay),
+    guardrailCount: Math.round(counts.guardrailCount * perBay),
+    couplingPinCount: Math.round(counts.couplingPinCount * perFrame),
+    basePlateCount: layout.legs,
+    screwJackCount: layout.legs,
+  };
+}
+
 export type ElevationOnlyTotals = {
   linearFeet: number;
   bayCount: number;
@@ -3089,7 +3154,7 @@ export function computeElevationOnlyTotals(
     if (tall > maxFrameTall) maxFrameTall = tall;
   }
 
-  return {
+  const totals: ElevationOnlyTotals = {
     linearFeet: parseFloat(linearFeet.toFixed(1)),
     bayCount,
     legCount,
@@ -3104,6 +3169,10 @@ export function computeElevationOnlyTotals(
     avgHeightFt: runs.length ? parseFloat((heightSum / runs.length).toFixed(1)) : 0,
     areaCount: runs.length,
   };
+  /* A layout from Design Space was counted leg by leg. Its counts stand, on
+     every screen that totals the job, rather than a recount from its lengths. */
+  const layout = quickBidLayoutOf(elevation);
+  return layout && runs.length > 0 ? applyLayoutCounts(totals, layout) : totals;
 }
 
 /**
@@ -3114,8 +3183,10 @@ export function computeElevationOnlyTotals(
  */
 export function buildPhaseReport(elevation: ProjectElevation | null, depth: EstimateDepth, totals?: ElevationOnlyTotals) {
   const t = totals ?? computeElevationOnlyTotals(elevation);
-  const levelCount = elevation?.overlayGeometry?.fullOverlayRows?.length ?? 0;
-  const tracedLevels = (elevation?.overlayGeometry?.fullOverlayRows ?? []).filter(r => r.points.length >= 3).length;
+  /* A portion is part of a level, not another level. */
+  const levelRows = (elevation?.overlayGeometry?.fullOverlayRows ?? []).filter(r => r.portionOf == null);
+  const levelCount = levelRows.length;
+  const tracedLevels = levelRows.filter(r => r.points.length >= 3).length;
   const courtyardCount = elevation?.courtyards?.length ?? 0;
 
   if (depth === "quick-bid") {

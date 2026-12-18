@@ -17,6 +17,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  applyLayoutCounts, type QuickBidLayout,
   calculateQuantityEngine, calculateTankQuantityEngine, canopyStack, DEFAULT_SCREW_JACK_MAX_IN, DEFAULT_WORKER_REACH_FT,
   getActiveElevation, partsForConfiguration, planksPerBayForWidth, saveActiveElevation,
   tunnelParts as tunnelParts_,
@@ -39,6 +40,15 @@ const FACES: FaceKey[] = ["north", "east", "south", "west"];
 type TunnelCoverage = "lineal" | "elevation" | "full";
 
 type Form = {
+  /**
+   * A layout drawn in Design Space, when this bid came from one.
+   *
+   * It replaces the typed sides. Its frames and planks are the count, and
+   * everything this form normally asks in order to work a count out - sides,
+   * widths, tunnel, erection - is switched off, because the drawing already
+   * answered it. A bid typed the ordinary way never has one.
+   */
+  layout?: QuickBidLayout | null;
   placement: "exterior" | "interior" | "both";
   coverage: "full" | "partial";
   faces: Record<FaceKey, boolean>;
@@ -121,9 +131,9 @@ const BLANK: Form = {
 
 // -- Small building blocks ----------------------------------------------------
 
-function Group({ step, title, children }: { step: string; title: string; children: React.ReactNode }) {
+function Group({ step, title, children, off }: { step: string; title: string; children: React.ReactNode; off?: boolean }) {
   return (
-    <section>
+    <section inert={off || undefined} aria-disabled={off || undefined} className={off ? "pointer-events-none select-none opacity-30" : undefined}>
       <div className="mb-2.5 flex items-baseline gap-2.5">
         <span className="font-mono text-[10px] font-bold tracking-[0.2em] text-orange-500">{step}</span>
         <h2 className="text-[14px] font-semibold text-white">{title}</h2>
@@ -539,7 +549,27 @@ export default function QuickBidForm() {
     return (face === "south" && form.mirrorNorthSouth) || (face === "west" && form.mirrorEastWest);
   }
 
+  /** The layout this bid was sent from Design Space, if it was. */
+  const layout = form.layout && Array.isArray(form.layout.runs) && form.layout.runs.length > 0 ? form.layout : null;
+
+  /*
+   * What the arithmetic is given.
+   *
+   * With a layout, the typed answers are set aside rather than mixed in: no
+   * sides, no trade rule choosing a width, no tunnel, no free-standing run.
+   * Site conditions stay as answered - they are about the ground, not the
+   * scaffold, and the drawing says nothing about them.
+   */
+  const calcForm = useMemo<Form>(() => layout
+    ? { ...form, placement: "exterior", coverage: "full", lf: BLANK.lf, ht: BLANK.ht, finishes: [],
+        pedestrian: false, erection: "tied", widthOverridden: true, mirrorNorthSouth: false, mirrorEastWest: false }
+    : form, [form, layout]);
+  const calcStructure: Structure = layout ? "building" : structure;
+
   const derived = useMemo(() => {
+    // Shadowed on purpose: everything below reads the answers the arithmetic is given.
+    const form = calcForm;
+    const structure = calcStructure;
     const backend = getBackendSettings();
     // How far down the deck sits and how much the jack can make up: Backend's
     // numbers, the same ones Set Scaffold and the section view figure with.
@@ -605,6 +635,16 @@ export default function QuickBidForm() {
       }
     }
 
+    /* A layout's runs stand where the typed sides would, each at its own height. */
+    if (layout) {
+      perFace.length = 0; lf = 0; height = 0;
+      layout.runs.forEach((run) => {
+        perFace.push({ face: run.label, lf: run.lengthFt, ht: run.heightFt });
+        lf += run.lengthFt;
+        height = Math.max(height, run.heightFt);
+      });
+    }
+
     // Each face is counted at its own height, then summed - a stepped
     // building priced at its tallest wall is a building priced wrong.
     /*
@@ -634,14 +674,15 @@ export default function QuickBidForm() {
     const engines = tankEngine
       ? [tankEngine]
       : perFace.length
-      ? perFace.map((row) =>
+      ? perFace.map((row, index) =>
           calculateQuantityEngine({
             linearFeet: row.lf,
             wallHeight: row.ht || height,
-            standardBayLength: form.bayFt,
-            scaffoldWidth: form.widthFt,
+            // A layout's run carries its own bay and width.
+            standardBayLength: layout?.runs[index]?.bayFt ?? form.bayFt,
+            scaffoldWidth: layout?.runs[index]?.widthFt ?? form.widthFt,
             frameHeight: 6.333,
-            plankCountPerBay: planksPerJump,
+            plankCountPerBay: layout?.runs[index] ? planksPerBayForWidth(layout.runs[index].widthFt) : planksPerJump,
             bracePattern: "Every Bay",
             wallOffset: 1,
             workerReachHeight: reachFt,
@@ -671,7 +712,17 @@ export default function QuickBidForm() {
      * could not be written down. A gripped face carries its own, and a typed
      * one has to arrive the same way or it is a lesser kind of run.
      */
-    const faceRuns = perFace.map((row, index) => ({ ...row, engine: engines[index] }));
+    const faceRuns = perFace.map((row, index) => {
+      const run = layout?.runs[index];
+      const engine = engines[index];
+      /* A layout's run was counted leg by leg where it was drawn. Those are its numbers. */
+      return {
+        ...row,
+        engine: run
+          ? { ...engine, legCount: run.legs, bayCount: run.bays, frameCount: run.frames, plankCount: run.planks }
+          : engine,
+      };
+    });
 
     /*
      * The building, as a shape.
@@ -745,6 +796,17 @@ export default function QuickBidForm() {
       screwJackExtensionIn: engines[0]?.screwJackExtensionIn ?? 0,
     };
 
+    /*
+     * A layout's frames and planks are the count.
+     *
+     * The engine above worked a count out from each run's length, which is
+     * what this form does for sides typed in. A layout was set out leg by leg
+     * and edited by hand, so its own figures replace those, and the parts
+     * that hang off them - braces, rail, pins, plates, jacks - follow in
+     * proportion so the load list is whole.
+     */
+    if (layout) Object.assign(q, applyLayoutCounts(q, layout));
+
     // Brackets: one per leg per jump, and the planks they carry.
     const brackets = bracketPartNo ? q.legCount * q.frameTall : 0;
     const bracketPlankCount = brackets * bracketPlanks;
@@ -815,13 +877,19 @@ export default function QuickBidForm() {
         text: `Opposite sides do not match, so these lengths do not close into one shape. The plan is drawn ${plan.widthFt}' x ${plan.depthFt}' off the longer of each pair - the counts still use every side at its own length.`,
       });
     }
-    if (structure === "building" && plan === null && perFace.length > 0) {
+    if (layout) {
+      flags.push({
+        tone: "note",
+        text: `Counted from the Design Space layout${layout.name ? ` "${layout.name}"` : ""}: ${layout.frames} frames and ${layout.planks} planks as drawn. Braces, rail, pins, plates and jacks are filled in from those.`,
+      });
+    }
+    if (!layout && structure === "building" && plan === null && perFace.length > 0) {
       flags.push({
         tone: "note",
         text: "A length is needed across and down - two opposite sides alone give no depth - before the layout can be drawn. The counts work without it.",
       });
     }
-    if (structure === "building" && perFace.length > 0 && perFace.length < 4 && form.coverage === "full") {
+    if (!layout && structure === "building" && perFace.length > 0 && perFace.length < 4 && form.coverage === "full") {
       flags.push({
         tone: "warn",
         text: `Full exterior selected but only ${perFace.length} of 4 sides have a length. The layout will be wrong until the rest are in.`,
@@ -989,7 +1057,7 @@ export default function QuickBidForm() {
       /** Which trade set the width, for the hint beside the control. */
       governingFinish: rule?.finish ?? "",
     };
-  }, [form, structure]);
+  }, [calcForm, calcStructure, layout]);
 
   const ready = derived.lf > 0 && derived.height > 0;
 
@@ -1259,7 +1327,40 @@ export default function QuickBidForm() {
       {/* -- Form ------------------------------------------------------- */}
       <div className="flex-1 overflow-y-auto" style={{ flexBasis: "68%" }}>
         <div className="max-w-[760px] px-6 py-5">
-          <div className="mb-5 inline-flex overflow-hidden rounded-lg border border-white/12">
+          {/*
+            * The layout this bid is priced from.
+            *
+            * Shown where the typed sides would be asked for, so it is plain
+            * what the numbers on the right came from and why the questions
+            * below are switched off.
+            */}
+          {layout && (
+            <div className="mb-5 rounded-xl border border-orange-500/30 bg-orange-500/[0.05] p-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div>
+                  <p className="font-mono text-[10px] font-bold uppercase tracking-[0.2em] text-orange-400">Layout from Design Space</p>
+                  <p className="mt-1 text-[14px] font-semibold text-white">{layout.name || "Untitled layout"}</p>
+                </div>
+                <div className="flex gap-5 text-right">
+                  <div><p className="font-mono text-[18px] font-bold text-orange-300">{layout.frames}</p><p className="font-mono text-[9px] uppercase tracking-[0.14em] text-zinc-500">frames</p></div>
+                  <div><p className="font-mono text-[18px] font-bold text-orange-300">{layout.planks}</p><p className="font-mono text-[9px] uppercase tracking-[0.14em] text-zinc-500">planks</p></div>
+                  <div><p className="font-mono text-[18px] font-bold text-zinc-300">{layout.lengthFt}&apos;</p><p className="font-mono text-[9px] uppercase tracking-[0.14em] text-zinc-500">lineal</p></div>
+                </div>
+              </div>
+              <div className="mt-3 grid gap-1 border-t border-white/8 pt-3">
+                {layout.runs.map((run, i) => (
+                  <div key={i} className="grid grid-cols-[minmax(0,1fr)_auto] gap-3 font-mono text-[10.5px] text-zinc-400">
+                    <span className="truncate">Run {run.label} &middot; {run.lengthFt}&apos; long &middot; {run.heightFt}&apos; high &middot; {run.bayFt}&apos; bays &middot; {run.widthFt === 3.5 ? "3'-6\"" : `${run.widthFt}'`} wide</span>
+                    <span className="text-zinc-300">{run.frames} frames &middot; {run.planks} planks</span>
+                  </div>
+                ))}
+              </div>
+              <p className="mt-3 text-[11px] leading-snug text-zinc-500">
+                The scaffold is the layout, so the questions that would describe it are switched off. Site conditions still apply.
+              </p>
+            </div>
+          )}
+          <div inert={layout ? true : undefined} className={`mb-5 inline-flex overflow-hidden rounded-lg border border-white/12 ${layout ? "pointer-events-none opacity-30" : ""}`}>
             {([
               { v: "building", label: "Building" },
               { v: "tank", label: "Tank" },
@@ -1279,7 +1380,7 @@ export default function QuickBidForm() {
           </div>
 
           <div className="space-y-5">
-            <Group step="01" title="Scope">
+            <Group step="01" title="Scope" off={Boolean(layout)}>
               <Row label="Scaffold placement" hint={structure === "tank" ? "A tank can take a ring outside, inside, or both" : undefined}>
                 <Segmented<Form["placement"]>
                   value={form.placement}
@@ -1355,7 +1456,7 @@ export default function QuickBidForm() {
               </Row>
             </Group>
 
-            <Group step="02" title="Dimensions">
+            <Group step="02" title="Dimensions" off={Boolean(layout)}>
               {structure === "tank" ? (
                 <>
                   <Row label="Measured by">
@@ -1500,7 +1601,7 @@ export default function QuickBidForm() {
             </Group>
 
             {structure === "building" && (
-              <Group step="04" title="Pedestrian tunnel">
+              <Group step="04" title="Pedestrian tunnel" off={Boolean(layout)}>
                 <Row label="Foot traffic below" hint="People passing under the scaffold while it stands">
                   <Segmented
                     value={form.pedestrian ? "yes" : "no"}
@@ -1553,7 +1654,7 @@ export default function QuickBidForm() {
               </Group>
             )}
 
-            <Group step="05" title="Erection">
+            <Group step="05" title="Erection" off={Boolean(layout)}>
               <Row label="Attachment" hint="Tied to the structure or standing on its own">
                 <Segmented
                   value={form.erection}
@@ -1912,7 +2013,17 @@ export default function QuickBidForm() {
                   </div>
                 )}
 
+                {/* A layout has already been laid out. Its next stop is the estimate. */}
+                {layout && (
+                  <button
+                    onClick={() => router.push("/estimate-review")}
+                    className="mt-4 w-full rounded-lg bg-orange-500 py-2 font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-black transition hover:bg-orange-400"
+                  >
+                    Estimate review
+                  </button>
+                )}
                 <button
+                  hidden={Boolean(layout)}
                   onClick={() => router.push("/set-scaffold-v2")}
                   className="mt-4 w-full rounded-lg bg-orange-500 py-2 font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-black transition hover:bg-orange-400"
                 >
