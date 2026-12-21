@@ -13,6 +13,7 @@ import {
   assignStrokeFaces, groupStrokesByFace, strokeDisplayName, FACE_ORDER, computeFrameMakeup, DEPTH_ORDER, getActiveElevation, getActiveProject, getEstimateDepth, planksPerBayForWidth, saveActiveElevation, setEstimateDepth, type EstimateDepth } from "@/lib/projectStore";
 import { clearPlanSheet, loadPlanSheet, savePlanPage, savePlanSheet } from "@/lib/planStore";
 import { classifySheet, isPlanTag, usefulSheets, type SheetGuess } from "@/lib/sheetIndex";
+import { carryStroke, floatPoint, floatSector, joinSectors, joinStrokePages, nextMatchLetter, openMatchLetters, openStrokeLetters, type MatchSector } from "@/lib/matchLines";
 import { getBackendSettings } from "@/lib/backendStore";
 import QuickBidForm from "@/components/quick-bid-form";
 
@@ -68,6 +69,25 @@ type FloorLevel = {
    * point, footage added up.
    */
   portions: Pt[][];
+  /*
+   * Match lines.
+   *
+   * A floor cut along a match line is drawn on two sheets, or four. Each
+   * piece is an outline like any other portion - it just lives on a sheet of
+   * its own - and the edge along the cut is marked with a letter. These sit
+   * beside `portions` and `tracePoints` rather than inside them, so a level
+   * that was never split carries none of it.
+   */
+  /** The sheet each portion was traced on. */
+  portionPages?: number[];
+  /** Each portion's marked edges: edge index to letter. */
+  portionMatches?: Record<number, string>[];
+  /** The sheet the outline being worked was traced on. */
+  tracePage?: number;
+  /** Its marked edges. */
+  traceMatches?: Record<number, string>;
+  /** The sheet the reference point was picked on. */
+  refPage?: number;
 };
 
 type ElevGripArea = {
@@ -404,6 +424,26 @@ export default function TakeoffWorkspaceAdvancedPage() {
   ]);
   const [activeLevel,  setActiveLevel]  = useState("main");
   const [refPickLevelId, setRefPickLevelId] = useState<string|null>(null);
+  /**
+   * The match-line question, open on one edge of one outline.
+   *
+   * `part` is the portion's index, or -1 for the outline being worked.
+   * `linking` is the second half of the question: which letter it meets.
+   */
+  const [matchAsk, setMatchAsk] = useState<{ levelId: string; part: number; edge: number; at: Pt; linking: boolean; strokeId?: string } | null>(null);
+  /** Sheets whose own text says Match or Matchline. */
+  const [matchPages, setMatchPages] = useState<Set<number>>(new Set());
+  /** Edges already answered "no" this visit, so passing over them again does not ask again. */
+  const matchDeclined = useRef<Set<string>>(new Set());
+  /*
+   * What a drag on a reference point is moving.
+   *
+   * Held and dragged, a reference point is a handle on the whole takeoff:
+   * every outline on the sheet slides with it, each staying where it was
+   * against the others. With Alt held it moves the point alone, which is
+   * what re-aligns one level against the rest.
+   */
+  const refDragKind = useRef<{ alone: boolean; last: Pt } | null>(null);
   /** A level's reference point being dragged to a new spot. */
   const [refDragLevelId, setRefDragLevelId] = useState<string|null>(null);
   const [overlayStored,setOverlayStored]= useState(false);
@@ -510,6 +550,41 @@ export default function TakeoffWorkspaceAdvancedPage() {
   const fileRef  = useRef<HTMLInputElement>(null);
   const imgRef   = useRef<HTMLImageElement>(null);
   const viewerRef= useRef<HTMLDivElement>(null);
+  /*
+   * Panning the sheet with a tool in hand.
+   *
+   * While tracing, every press on the sheet is a point, so there was no way
+   * to slide the sheet sideways except the scroll bar - and a press on the
+   * scroll bar was taken as a point too. Space held down, or the middle
+   * mouse button, turns a drag into a pan and nothing else.
+   */
+  const spaceHeld = useRef(false);
+  const panFrom = useRef<{ x: number; y: number; left: number; top: number } | null>(null);
+  const [panning, setPanning] = useState(false);
+  /** A press that lands on the viewer's own scroll bars, not on the sheet. */
+  function onScrollBar(e: React.MouseEvent): boolean {
+    const box = viewerRef.current;
+    if (!box) return false;
+    const r = box.getBoundingClientRect();
+    return e.clientX - r.left - box.clientLeft >= box.clientWidth || e.clientY - r.top - box.clientTop >= box.clientHeight;
+  }
+  useEffect(() => {
+    const typing = (t: EventTarget | null) => {
+      const tag = (t as HTMLElement | null)?.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    };
+    const down = (e: KeyboardEvent) => {
+      if (e.code !== "Space" || typing(e.target)) return;
+      spaceHeld.current = true;
+      e.preventDefault(); // the page would otherwise jump down a screen
+    };
+    const up = (e: KeyboardEvent) => { if (e.code === "Space") { spaceHeld.current = false; } };
+    const blur = () => { spaceHeld.current = false; panFrom.current = null; setPanning(false); };
+    window.addEventListener("keydown", down);
+    window.addEventListener("keyup", up);
+    window.addEventListener("blur", blur);
+    return () => { window.removeEventListener("keydown", down); window.removeEventListener("keyup", up); window.removeEventListener("blur", blur); };
+  }, []);
 
   useEffect(() => {
     try {
@@ -609,20 +684,42 @@ export default function TakeoffWorkspaceAdvancedPage() {
       if (rows.length > 0) {
         /* A portion is saved as a row of its own that names its level's row. */
         const partOf = (row: unknown) => (row as { portionOf?: number | null }).portionOf ?? null;
-        setFloorLevels(rows.filter(row => partOf(row) === null).map((row, i) => ({
-          portions: rows.filter(other => partOf(other) === row.id && (other.points?.length ?? 0) >= 3).map(other => other.points as Pt[]),
-          id: `lvl-${row.id ?? i}`,
-          levelName: row.level || `Level ${i + 1}`,
-          isKeyFloor: Boolean(row.isKeyFloor),
-          linealFeet: row.linealFeet ?? 0,
-          color: row.color || LEVEL_COLORS[i % LEVEL_COLORS.length],
-          tracePoints: (row.points ?? []) as Pt[],
-          traceClosed: Boolean(row.closed),
-          fromRoofPlan: Boolean(row.fromRoofPlan),
-          traceMode: false,
-          stored: true,
-          refPoint: ((row as unknown as { refPoint?: Pt | null }).refPoint ?? null),
-        })));
+        /* A level joined on match lines was saved as the building it makes.
+           Its pieces, as traced, ride on its row and are what comes back. */
+        type SavedPieces = { sectors?: { points: Pt[]; page: number; matches: Record<number, string> }[]; sectorRef?: { point: Pt; page: number } | null };
+        const piecesOf = (row: unknown) => {
+          const kept = (row as SavedPieces).sectors;
+          return Array.isArray(kept) && kept.length > 0 && kept.every(piece => Array.isArray(piece?.points)) ? kept : null;
+        };
+        setFloorLevels(rows.filter(row => partOf(row) === null).map((row, i): FloorLevel => {
+          const level: FloorLevel = {
+            portions: rows.filter(other => partOf(other) === row.id && (other.points?.length ?? 0) >= 3).map(other => other.points as Pt[]),
+            id: `lvl-${row.id ?? i}`,
+            levelName: row.level || `Level ${i + 1}`,
+            isKeyFloor: Boolean(row.isKeyFloor),
+            linealFeet: row.linealFeet ?? 0,
+            color: row.color || LEVEL_COLORS[i % LEVEL_COLORS.length],
+            tracePoints: (row.points ?? []) as Pt[],
+            traceClosed: Boolean(row.closed),
+            fromRoofPlan: Boolean(row.fromRoofPlan),
+            traceMode: false,
+            stored: true,
+            refPoint: ((row as unknown as { refPoint?: Pt | null }).refPoint ?? null),
+          };
+          const pieces = piecesOf(row);
+          if (!pieces) return level;
+          const last = pieces[pieces.length - 1], rest = pieces.slice(0, -1);
+          const ref = (row as SavedPieces).sectorRef ?? null;
+          return {
+            ...level,
+            tracePoints: last.points, traceClosed: true, tracePage: last.page || undefined, traceMatches: last.matches ?? {},
+            portions: rest.map(piece => piece.points),
+            portionPages: rest.map(piece => piece.page ?? 0),
+            portionMatches: rest.map(piece => piece.matches ?? {}),
+            refPoint: ref ? ref.point : level.refPoint,
+            refPage: ref?.page || undefined,
+          };
+        }));
         setOverlayStored(true);
         setLastSaved(new Date());
       }
@@ -974,6 +1071,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
    * from the drawing - which would be wrong often and wrong confidently.
    */
   const scanSheets = useCallback(async (pdf: any) => {
+    const saysMatch = new Set<number>();
     if (!pdf) return;
     setScanningSheets(true);
     try {
@@ -988,6 +1086,12 @@ export default function TakeoffWorkspaceAdvancedPage() {
           const items = (content.items ?? [])
             .filter((item: any) => typeof item?.str === "string" && item.str.trim() !== "")
             .map((item: any) => ({ str: item.str, transform: item.transform, height: item.height }));
+          /* "MATCHLINE" or "MATCH LINE" anywhere on the sheet, or "MATCH" as
+             a label of its own. The bare word inside a longer note - "match
+             existing finish" is on half the sheets ever drawn - is not one. */
+          if (items.some((item: { str: string }) => /\bMATCH\s*-?\s*LINE\b/i.test(item.str) || /^\s*MATCH(\s+[A-Z0-9]{1,2})?\s*$/i.test(item.str))) {
+            saysMatch.add(n);
+          }
           const view = page.getViewport({ scale: 1 });
           found.push(classifySheet(n, items, {
             width: view.width,
@@ -1001,6 +1105,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
         }
       }
       setSheetGuesses(found);
+      setMatchPages(saysMatch);
       /*
        * Nothing is turned automatically.
        *
@@ -1401,8 +1506,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
       if (lvl.id === excludeLevelId) return;
       if (lvl.refPoint) consider(lvl.refPoint, "ref");
     });
-    floorLevels.forEach((lvl) => lvl.tracePoints.forEach((p) => consider(p, "corner")));
-    floorLevels.forEach((lvl) => lvl.portions.forEach((part) => part.forEach((p) => consider(p, "corner"))));
+    floorLevels.forEach((lvl) => { if (drawnInPlace(lvl, lvl.tracePage)) lvl.tracePoints.forEach((p) => consider(p, "corner")); });
+    floorLevels.forEach((lvl) => lvl.portions.forEach((part, k) => { if (drawnInPlace(lvl, lvl.portionPages?.[k])) part.forEach((p) => consider(p, "corner")); }));
 
     return best ? { pt: best.pt, kind: best.kind } : { pt, kind: null };
   }
@@ -1500,61 +1605,346 @@ export default function TakeoffWorkspaceAdvancedPage() {
    * The copy is taken once and is editable afterwards - a live link would mean
    * changing one floor silently changed another.
    */
-  /** A level's footage: the outline being worked, if it is closed, and every finished portion. */
-  function levelFeet(portions: Pt[][], current: Pt[] | null): number {
-    const puf = tabScales.floor.pageUnitsPerFoot;
-    if (!puf) return 0;
-    const all = [...portions, ...(current && current.length >= 3 ? [current] : [])];
-    return parseFloat(all.reduce((sum, part) => sum + calcPerimeterFt(part, puf), 0).toFixed(2));
+  /** One outline's wall, in feet: its edges at its own sheet's scale, match lines left out. */
+  function outlineFeet(pts: Pt[], marks: Record<number, string> | undefined, page: number | undefined): number {
+    const puf = pufOfPage(page ?? 0);
+    if (!puf || pts.length < 3) return 0;
+    let px = 0;
+    pts.forEach((p, i) => { if (!marks?.[i]) { const q = pts[(i + 1) % pts.length]; px += Math.hypot(q.x - p.x, q.y - p.y); } });
+    return Math.round(px / puf);
+  }
+
+  /** A sheet's scale: its own if it has one locked, otherwise the one in hand. */
+  const pufOfPage = (page: number) =>
+    (page ? pageScales[page]?.pageUnitsPerFoot : 0) || tabScales.floor.pageUnitsPerFoot || 0;
+
+  /** A level's closed outlines as the pieces a match line joins: portions first, then the one being worked. */
+  function sectorsOf(l: FloorLevel): MatchSector[] {
+    const list: MatchSector[] = l.portions.map((points, k) => ({
+      points, page: l.portionPages?.[k] ?? 0, matches: l.portionMatches?.[k] ?? {},
+    }));
+    if (l.traceClosed && l.tracePoints.length >= 3) {
+      list.push({ points: l.tracePoints, page: l.tracePage ?? 0, matches: l.traceMatches ?? {} });
+    }
+    return list;
+  }
+
+  /**
+   * A level's footage.
+   *
+   * Every closed outline, less every match line - a match line is a cut in
+   * the drawing, not a wall. Each piece is measured at its own sheet's scale.
+   */
+  function feetOfLevel(l: FloorLevel): number {
+    const sectors = sectorsOf(l);
+    if (sectors.length === 0 || !sectors.every(sector => pufOfPage(sector.page) > 0)) return 0;
+    return joinSectors(sectors, pufOfPage).feet;
+  }
+
+  /**
+   * Whether an outline is drawn where it was traced.
+   *
+   * A level that was never split draws on every sheet, as it always has, so
+   * the floor below shows through while the floor above is traced. A piece of
+   * a split level is another matter: on a sheet that holds a different piece
+   * of the same level it would land on top of it, so it floats beside it on
+   * its match line instead.
+   */
+  function drawnInPlace(l: FloorLevel, page: number | undefined): boolean {
+    if (!page || page === currentPageNo) return true;
+    const pages = [...(l.portionPages ?? []), ...(l.tracePoints.length > 0 ? [l.tracePage ?? 0] : [])];
+    return !pages.some(p => p === currentPageNo);
   }
 
   /** Sets the closed outline aside as a finished portion and starts another on the same level. */
   function addPortion(levelId: string) {
     setActiveLevel(levelId);
+    setMatchAsk(null);
     setFloorLevels(prev=>prev.map(l=>{
       if (l.id!==levelId || !l.traceClosed || l.tracePoints.length<3) return l;
-      const portions = [...l.portions, l.tracePoints];
-      return { ...l, portions, tracePoints: [], traceClosed: false, traceMode: true, stored: false,
-               linealFeet: levelFeet(portions, null) };
+      const next: FloorLevel = {
+        ...l,
+        portions: [...l.portions, l.tracePoints],
+        portionPages: [...l.portions.map((_, k)=>l.portionPages?.[k] ?? 0), l.tracePage ?? 0],
+        portionMatches: [...l.portions.map((_, k)=>l.portionMatches?.[k] ?? {}), l.traceMatches ?? {}],
+        tracePoints: [], traceClosed: false, traceMode: true, stored: false,
+        tracePage: undefined, traceMatches: {},
+      };
+      return { ...next, linealFeet: feetOfLevel(next) };
     }));
   }
 
   function removePortion(levelId: string, index: number) {
+    setMatchAsk(null);
     setFloorLevels(prev=>prev.map(l=>{
       if (l.id!==levelId) return l;
-      const portions = l.portions.filter((_, i)=>i!==index);
-      return { ...l, portions, stored: false, linealFeet: levelFeet(portions, l.traceClosed ? l.tracePoints : null) };
+      const keep = (_: unknown, i: number) => i !== index;
+      const next: FloorLevel = {
+        ...l,
+        portions: l.portions.filter(keep),
+        portionPages: l.portions.map((_, k)=>l.portionPages?.[k] ?? 0).filter(keep),
+        portionMatches: l.portions.map((_, k)=>l.portionMatches?.[k] ?? {}).filter(keep),
+        stored: false,
+      };
+      return { ...next, linealFeet: feetOfLevel(next) };
     }));
+  }
+
+  /** The letter on an edge, if it has been marked a match line. */
+  function matchLetterAt(l: FloorLevel, part: number, edge: number): string | undefined {
+    return (part < 0 ? l.traceMatches : l.portionMatches?.[part])?.[edge];
+  }
+
+  /** Marks an edge a match line with a letter, or clears it with null. */
+  function setMatchLetter(levelId: string, part: number, edge: number, letter: string | null) {
+    setFloorLevels(prev=>prev.map(l=>{
+      if (l.id!==levelId) return l;
+      const next: FloorLevel = { ...l, stored: false };
+      if (part < 0) {
+        const marks = { ...(l.traceMatches ?? {}) };
+        if (letter) marks[edge] = letter; else delete marks[edge];
+        next.traceMatches = marks;
+      } else {
+        const all = l.portions.map((_, k)=>({ ...(l.portionMatches?.[k] ?? {}) }));
+        if (letter) all[part][edge] = letter; else delete all[part][edge];
+        next.portionMatches = all;
+      }
+      return { ...next, linealFeet: feetOfLevel(next) };
+    }));
+  }
+
+  /** Marks a highlight a match line with a letter, or turns it back into a wall with null. */
+  function setStrokeMatch(id: string, letter: string | null) {
+    setHighlights(prev=>prev.map(row=>{
+      if (row.id!==id) return row;
+      if (letter) return { ...row, matchLetter: letter, lf: 0, heightFt: 0, face: "" };
+      const puf = pufOfPage(row.page ?? 0);
+      const lf = puf > 0 ? parseFloat((Math.hypot(row.b.x-row.a.x, row.b.y-row.a.y)/puf).toFixed(1)) : 0;
+      return { ...row, matchLetter: undefined, lf };
+    }));
+  }
+
+  /**
+   * What the match-line question is being asked about.
+   *
+   * An edge of a traced outline, or a highlight. Either way the question and
+   * its answers are the same, so the pop-up talks to this rather than to
+   * whichever kind it happens to be.
+   */
+  function matchTarget(): { key: string; letter?: string; waiting: string[]; used: string[]; set: (letter: string | null) => void } | null {
+    if (!matchAsk) return null;
+    if (matchAsk.strokeId) {
+      const stroke = highlights.find(h=>h.id===matchAsk.strokeId);
+      if (!stroke) return null;
+      return {
+        key: `stroke|${stroke.id}`,
+        letter: stroke.matchLetter,
+        waiting: openStrokeLetters(highlights, stroke.id),
+        used: highlights.flatMap(h=>h.matchLetter ? [h.matchLetter] : []),
+        set: (letter) => setStrokeMatch(stroke.id, letter),
+      };
+    }
+    const level = floorLevels.find(l=>l.id===matchAsk.levelId);
+    if (!level) return null;
+    const sectors = sectorsOf(level);
+    return {
+      key: `${matchAsk.levelId}|${matchAsk.part}|${matchAsk.edge}`,
+      letter: matchLetterAt(level, matchAsk.part, matchAsk.edge),
+      waiting: openMatchLetters(sectors, matchAsk.part < 0 ? level.portions.length : matchAsk.part),
+      used: sectors.flatMap(sector=>Object.values(sector.matches)),
+      set: (letter) => setMatchLetter(level.id, matchAsk.part, matchAsk.edge, letter),
+    };
+  }
+
+  /**
+   * "Match line? Yes."
+   *
+   * If a letter elsewhere is still waiting for its other side, the question
+   * becomes which one this meets. Otherwise it takes the next letter and is done.
+   */
+  function answerMatchYes() {
+    const target = matchTarget();
+    if (!matchAsk || !target) { setMatchAsk(null); return; }
+    if (target.waiting.length > 0) { setMatchAsk({ ...matchAsk, linking: true }); return; }
+    target.set(nextMatchLetter(target.used));
+    setMatchAsk(null);
+  }
+
+  /** How the sheets that carry match highlights sit against each other. */
+  const strokeJoin = joinStrokePages(highlights, pufOfPage);
+
+  /**
+   * Where a highlight is drawn on the sheet in view.
+   *
+   * On its own sheet, where it was swiped. On a sheet joined to its own by a
+   * match line, carried across so it sits where the building continues.
+   * Otherwise where it always was.
+   */
+  function placeStroke<T extends StoredHighlight>(h: T): T {
+    if (!h.page || h.page === currentPageNo) return h;
+    const carried = carryStroke(strokeJoin, h, currentPageNo, pufOfPage);
+    return carried ? { ...h, a: carried.a, b: carried.b } : h;
+  }
+
+  /** The highlight under a point on the sheet in view: a swiped wall, or a match line. */
+  function strokeUnder(pt: Pt): string | null {
+    const reach = 8 / Math.max(viewerZoom, 0.05);
+    for (const h of highlights) {
+      if (!(h.lf > 0 || h.matchLetter)) continue;
+      if (h.page && h.page !== currentPageNo) continue;
+      const dx = h.b.x - h.a.x, dy = h.b.y - h.a.y, len2 = dx*dx + dy*dy;
+      if (len2 === 0) continue;
+      const t = Math.max(0, Math.min(1, ((pt.x - h.a.x)*dx + (pt.y - h.a.y)*dy) / len2));
+      if (Math.hypot(pt.x - (h.a.x + t*dx), pt.y - (h.a.y + t*dy)) <= reach) return h.id;
+    }
+    return null;
+  }
+
+  /** The closed outline edge under a point on the sheet in view, if any. */
+  function matchEdgeUnder(pt: Pt): { levelId: string; part: number; edge: number } | null {
+    const reach = 6 / Math.max(viewerZoom, 0.05);
+    const near = (a: Pt, b: Pt) => {
+      const dx = b.x - a.x, dy = b.y - a.y, len2 = dx*dx + dy*dy;
+      if (len2 === 0) return false;
+      const t = Math.max(0, Math.min(1, ((pt.x - a.x)*dx + (pt.y - a.y)*dy) / len2));
+      return Math.hypot(pt.x - (a.x + t*dx), pt.y - (a.y + t*dy)) <= reach;
+    };
+    const ordered = [...floorLevels].sort((a, b) => (a.id === activeLevel ? -1 : 0) - (b.id === activeLevel ? -1 : 0));
+    for (const l of ordered) {
+      const outlines: { part: number; pts: Pt[]; page: number | undefined }[] = [
+        ...l.portions.map((pts, k) => ({ part: k, pts, page: l.portionPages?.[k] })),
+        ...(l.traceClosed && l.tracePoints.length >= 3 ? [{ part: -1, pts: l.tracePoints, page: l.tracePage }] : []),
+      ];
+      for (const outline of outlines) {
+        if (outline.page && outline.page !== currentPageNo) continue;
+        for (let i = 0; i < outline.pts.length; i++) {
+          if (near(outline.pts[i], outline.pts[(i + 1) % outline.pts.length])) return { levelId: l.id, part: outline.part, edge: i };
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
+   * What a level draws besides the outline in hand: its other portions, its
+   * match lines, and any piece on another sheet floated to where it joins.
+   */
+  function levelExtras(l: FloorLevel, mk: number): React.ReactNode[] | null {
+    const out: React.ReactNode[] = [];
+    /* A match line: thick and dashed, the way a drafter draws one, over a
+       pale band that hides the thin wall line underneath it. */
+    const matchLine = (a: Pt, b: Pt, letter: string, key: string) => {
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const label = `MATCH ${letter}`;
+      return (
+        <g key={key}>
+          <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="#ffffff" strokeWidth={7*mk} opacity="0.92"/>
+          <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke={l.color} strokeWidth={5*mk}
+            strokeDasharray={`${13*mk},${8*mk}`} strokeLinecap="butt"/>
+          <rect x={mx - (label.length*3.4 + 6)*mk} y={my + 7*mk} width={(label.length*6.8 + 12)*mk} height={15*mk}
+            fill="#0b0907" stroke={l.color} strokeWidth={0.9*mk}/>
+          <text x={mx} y={my + 18*mk} textAnchor="middle" fontSize={10*mk} fill={l.color}
+            fontFamily="monospace" fontWeight="bold">{label}</text>
+        </g>
+      );
+    };
+    const marksOn = (pts: Pt[], marks: Record<number, string> | undefined, key: string) =>
+      Object.entries(marks ?? {}).forEach(([edge, letter]) => {
+        const i = Number(edge);
+        if (pts[i] && pts.length >= 3) out.push(matchLine(pts[i], pts[(i + 1) % pts.length], letter, `${key}-${edge}`));
+      });
+
+    l.portions.forEach((part, k) => {
+      if (!drawnInPlace(l, l.portionPages?.[k]) || part.length === 0) return;
+      const cx = part.reduce((n,p)=>n+p.x,0)/part.length, cy = part.reduce((n,p)=>n+p.y,0)/part.length;
+      out.push(
+        <g key={`part-${k}`}>
+          <polygon points={part.map(p=>`${p.x},${p.y}`).join(" ")}
+            fill={l.fromRoofPlan?"none":"rgba(249,115,22,0.08)"}
+            stroke={l.color} strokeWidth={1.5*mk}
+            strokeDasharray={l.fromRoofPlan?`${9*mk},${5*mk}`:"none"}/>
+          <text x={cx} y={cy} textAnchor="middle" fontSize={10*mk} fill={l.color}
+            fontFamily="monospace" fontWeight="bold" opacity="0.8">{String.fromCharCode(65+k)}</text>
+        </g>
+      );
+      marksOn(part, l.portionMatches?.[k], `pm-${k}`);
+    });
+    if (l.traceClosed && drawnInPlace(l, l.tracePage)) marksOn(l.tracePoints, l.traceMatches, "tm");
+
+    /* Pieces of this level drawn on other sheets, floated to where their
+       match lines put them beside the piece on this sheet. */
+    const sectors = sectorsOf(l);
+    const elsewhere = sectors.map(sector => !drawnInPlace(l, sector.page));
+    if (elsewhere.some(Boolean) && sectors.every(sector => pufOfPage(sector.page) > 0)) {
+      const view = sectors.findIndex(sector => sector.page === currentPageNo);
+      const joined = view >= 0 ? joinSectors(sectors, pufOfPage) : null;
+      if (joined) elsewhere.forEach((away, index) => {
+        if (!away) return;
+        const pts = floatSector(sectors, joined, view, index, pufOfPage);
+        if (!pts || pts.length < 3) return;
+        const cx = pts.reduce((n,p)=>n+p.x,0)/pts.length, cy = pts.reduce((n,p)=>n+p.y,0)/pts.length;
+        out.push(
+          <g key={`float-${index}`} opacity="0.6">
+            <polygon points={pts.map(p=>`${p.x},${p.y}`).join(" ")} fill="rgba(249,115,22,0.05)"
+              stroke={l.color} strokeWidth={1.2*mk} strokeDasharray={`${5*mk},${4*mk}`}/>
+            <text x={cx} y={cy} textAnchor="middle" fontSize={10*mk} fill={l.color}
+              fontFamily="monospace" fontWeight="bold">SHEET {sectors[index].page}</text>
+          </g>
+        );
+      });
+    }
+    return out.length > 0 ? out : null;
   }
 
   /**
    * The rows a set of levels is saved as.
    *
-   * One row per level, as before, and one more for each extra portion. The
-   * level's own row carries its largest outline and the level's whole
-   * footage; a portion's row carries its own outline and names the row it
-   * belongs to. Everything downstream that reads one outline per level keeps
-   * working, and Set Scaffold lays the extra portions out as runs of their own.
+   * One row per level, as before, and one more for each further run of wall.
+   * A level in one piece is one row. A level in portions is its largest
+   * outline and a row for each other. A level cut by match lines is first
+   * joined on them: the row carries the building as it stands, not the
+   * pieces it was drawn in, so everything downstream reads one outline and
+   * never learns the floor was split. The pieces themselves ride along on
+   * the level's row, to be traced again when the job reopens.
    */
   function overlayRowsFor(levels: FloorLevel[]) {
-    const puf = tabScales.floor.pageUnitsPerFoot;
-    const feet = (pts: Pt[]) => (puf ? calcPerimeterFt(pts, puf) : 0);
+    const floorPuf = tabScales.floor.pageUnitsPerFoot;
     return levels.flatMap((level, i) => {
       const base = {
         isKeyFloor: level.isKeyFloor, overlayType: "Level", level: level.levelName,
         color: level.color, pageNumber: currentPageNo,
         fromRoofPlan: Boolean(level.fromRoofPlan), refPoint: level.refPoint,
       };
-      const closed = [...level.portions, ...(level.traceClosed && level.tracePoints.length >= 3 ? [level.tracePoints] : [])];
-      if (level.portions.length === 0 || closed.length === 0) {
+      const sectors = sectorsOf(level);
+      const marked = sectors.some(sector => Object.keys(sector.matches).length > 0);
+      if (sectors.length === 0 || (level.portions.length === 0 && !marked) || !sectors.every(sector => pufOfPage(sector.page) > 0)) {
         return [{ ...base, id: i+1, points: level.tracePoints, closed: level.traceClosed,
                   linealFeet: level.linealFeet, alignedPoints: level.tracePoints, portionOf: null as number | null }];
       }
-      const ordered = closed.slice().sort((a, b) => feet(b) - feet(a));
-      return ordered.map((pts, k) => k === 0
-        ? { ...base, id: i+1, points: pts, closed: true, linealFeet: level.linealFeet, alignedPoints: pts, portionOf: null as number | null }
-        : { ...base, id: (i+1)*1000 + k, isKeyFloor: false, points: pts, closed: true,
-            linealFeet: parseFloat(feet(pts).toFixed(2)), alignedPoints: pts, portionOf: (i+1) as number | null });
+      const joined = joinSectors(sectors, pufOfPage);
+      /* The join comes back in its first piece's sheet units. Everything
+         saved is read at the one scale saved with it, so it is put there. */
+      const anchorPuf = pufOfPage(sectors[0].page);
+      const k0 = floorPuf && anchorPuf ? floorPuf / anchorPuf : 1;
+      const scaled = (pts: Pt[]) => (k0 === 1 ? pts : pts.map(p => ({ x: p.x * k0, y: p.y * k0 })));
+      /* The reference point is carried from the sheet it was picked on to where that sheet's piece landed. */
+      let refPoint = level.refPoint;
+      if (refPoint) {
+        const from = sectors.findIndex(sector => sector.page && sector.page === level.refPage);
+        const moved = from > 0 ? floatPoint(sectors, joined, 0, from, pufOfPage, refPoint) : refPoint;
+        if (moved) refPoint = { x: moved.x * k0, y: moved.y * k0 };
+      }
+      const pieces = {
+        sectors: sectors.map(sector => ({ points: sector.points, page: sector.page, matches: sector.matches })),
+        sectorRef: level.refPoint ? { point: level.refPoint, page: level.refPage ?? 0 } : null,
+      };
+      return joined.chains.map((chain, k) => {
+        const pts = scaled(chain.points);
+        const shape = { points: pts, alignedPoints: pts, closed: !chain.open, openOutline: chain.open, insideOutline: chain.inside };
+        return k === 0
+          ? { ...base, ...shape, ...pieces, refPoint, id: i+1, linealFeet: level.linealFeet, portionOf: null as number | null }
+          : { ...base, ...shape, refPoint, id: (i+1)*1000 + k, isKeyFloor: false, linealFeet: chain.feet, portionOf: (i+1) as number | null };
+      });
     });
   }
 
@@ -1565,6 +1955,11 @@ export default function TakeoffWorkspaceAdvancedPage() {
       ...l,
       tracePoints: src.tracePoints.map(p => ({ ...p })),
       portions: src.portions.map(part => part.map(p => ({ ...p }))),
+      portionPages: src.portionPages ? [...src.portionPages] : undefined,
+      portionMatches: src.portionMatches ? src.portionMatches.map(marks => ({ ...marks })) : undefined,
+      tracePage: src.tracePage,
+      traceMatches: src.traceMatches ? { ...src.traceMatches } : undefined,
+      refPage: src.refPage,
       traceClosed: src.traceClosed,
       traceMode: false,
       refPoint: src.refPoint ? { ...src.refPoint } : l.refPoint,
@@ -1655,6 +2050,19 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
   // -- Viewer mouse handlers --------------------------------------------------
   function handleViewerMouseDown(e:React.MouseEvent<HTMLDivElement>) {
+    /* The scroll bars belong to the viewer, not to the drawing. */
+    if (onScrollBar(e)) return;
+    /* Space and drag, or the middle button: slide the sheet, place nothing. */
+    if (e.button === 1 || (e.button === 0 && spaceHeld.current)) {
+      const box = viewerRef.current;
+      if (box) {
+        e.preventDefault();
+        panFrom.current = { x: e.clientX, y: e.clientY, left: box.scrollLeft, top: box.scrollTop };
+        setPanning(true);
+      }
+      return;
+    }
+    if (e.button !== 0) return;
     const pt=getImgPt(e); if(!pt) return;
 
     // Measuring is a read, not an edit, so it takes the click before any
@@ -1708,11 +2116,30 @@ export default function TakeoffWorkspaceAdvancedPage() {
         && !floorLevels.some(l=>l.traceMode&&!l.traceClosed)) {
       const grab = 10 / Math.max(viewerZoom, 0.05);
       const held = floorLevels.find(l=>l.refPoint && Math.hypot(l.refPoint.x-pt.x, l.refPoint.y-pt.y) <= grab);
-      if (held) { e.preventDefault(); setActiveLevel(held.id); setRefDragLevelId(held.id); return; }
+      if (held && (!held.refPage || held.refPage === currentPageNo || drawnInPlace(held, held.refPage))) {
+        e.preventDefault(); setActiveLevel(held.id); setRefDragLevelId(held.id);
+        refDragKind.current = { alone: e.altKey, last: pt };
+        return;
+      }
+      /* A click on a closed outline's edge always asks the match-line
+         question, even where passing over it was answered "no" before. */
+      const edge = matchEdgeUnder(pt);
+      if (edge) {
+        matchDeclined.current.delete(`${edge.levelId}|${edge.part}|${edge.edge}`);
+        setMatchAsk({ ...edge, at: pt, linking: false });
+        return;
+      }
+      const swiped = depthTab === "full-bid" ? strokeUnder(pt) : null;
+      if (swiped) {
+        matchDeclined.current.delete(`stroke|${swiped}`);
+        setMatchAsk({ levelId: "", part: -1, edge: -1, strokeId: swiped, at: pt, linking: false });
+        return;
+      }
+      if (matchAsk) setMatchAsk(null);
     }
     if (refPickLevelId) {
       const snapped = snapPoint(pt, refPickLevelId ?? undefined);
-      setFloorLevels(prev=>prev.map(l=>l.id===refPickLevelId?{...l,refPoint:snapped.pt,stored:false}:l));
+      setFloorLevels(prev=>prev.map(l=>l.id===refPickLevelId?{...l,refPoint:snapped.pt,refPage:currentPageNo,stored:false}:l));
       setRefPickLevelId(null);
       return;
     }
@@ -1727,7 +2154,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
          first point of an outline has nothing to be square to. */
       const previous = lvl.tracePoints[lvl.tracePoints.length - 1];
       const placed = placeTracePoint(pt, previous, e.altKey);
-      setFloorLevels(prev=>prev.map(l=>l.id===activeLevel?{...l,tracePoints:[...l.tracePoints,placed]}:l));
+      setFloorLevels(prev=>prev.map(l=>l.id===activeLevel?{...l,tracePoints:[...l.tracePoints,placed],
+        tracePage:l.tracePoints.length===0?currentPageNo:l.tracePage}:l));
       setTracePreview(null);
       return;
     }
@@ -1744,6 +2172,14 @@ export default function TakeoffWorkspaceAdvancedPage() {
   }
 
   function handleViewerMouseMove(e:React.MouseEvent<HTMLDivElement>) {
+    if (panFrom.current) {
+      const box = viewerRef.current;
+      if (box) {
+        box.scrollLeft = panFrom.current.left - (e.clientX - panFrom.current.x);
+        box.scrollTop = panFrom.current.top - (e.clientY - panFrom.current.y);
+      }
+      return;
+    }
     /*
      * Tracing gets the snap marker too.
      *
@@ -1752,12 +2188,54 @@ export default function TakeoffWorkspaceAdvancedPage() {
      * constantly trying to land on a corner, nothing told you it was about
      * to snap. You found out after the click.
      */
-    if (refDragLevelId) {
+    /*
+     * Passing over a closed outline's edge asks whether it is a match line.
+     *
+     * Only with nothing in hand. The question stays put once asked, so it can
+     * be reached and answered, and goes away when the cursor leaves the area.
+     */
+    if (activeTab==="floor" && !highlightMode && !refDragLevelId && !refPickLevelId && !measureMode && !checkMode && !scale.pickingPoint && !gripMode
+        && !floorLevels.some(l=>l.traceMode&&!l.traceClosed)) {
       const raw = getImgPt(e);
       if (raw) {
-        const snapped = e.altKey ? { pt: raw, kind: null } : snapPoint(raw, refDragLevelId);
+        if (matchAsk) {
+          const away = Math.hypot(raw.x - matchAsk.at.x, raw.y - matchAsk.at.y) * viewerZoom;
+          if (away > 140 && !(e.target as HTMLElement | null)?.closest?.("[data-match-ask]")) setMatchAsk(null);
+        } else {
+          const edge = matchEdgeUnder(raw);
+          const swiped = !edge && depthTab === "full-bid" ? strokeUnder(raw) : null;
+          if (edge && !matchDeclined.current.has(`${edge.levelId}|${edge.part}|${edge.edge}`)) {
+            setMatchAsk({ ...edge, at: raw, linking: false });
+          } else if (swiped && !matchDeclined.current.has(`stroke|${swiped}`)) {
+            setMatchAsk({ levelId: "", part: -1, edge: -1, strokeId: swiped, at: raw, linking: false });
+          }
+        }
+      }
+    } else if (matchAsk) {
+      setMatchAsk(null);
+    }
+    if (refDragLevelId) {
+      const raw = getImgPt(e);
+      if (raw && refDragKind.current?.alone) {
+        const snapped = snapPoint(raw, refDragLevelId);
         setSnapPreview(snapped.kind ? { pt: snapped.pt, kind: snapped.kind } : null);
-        setFloorLevels(prev=>prev.map(l=>l.id===refDragLevelId?{...l,refPoint:snapped.pt,stored:false}:l));
+        setFloorLevels(prev=>prev.map(l=>l.id===refDragLevelId?{...l,refPoint:snapped.pt,refPage:currentPageNo,stored:false}:l));
+      } else if (raw && refDragKind.current) {
+        /* Everything drawn on this sheet moves by what the cursor moved. A
+           piece of a split level that lives on another sheet is left where
+           it was traced; it follows on its match line by itself. */
+        const dx = raw.x - refDragKind.current.last.x, dy = raw.y - refDragKind.current.last.y;
+        refDragKind.current.last = raw;
+        if (dx !== 0 || dy !== 0) {
+          const shift = (p: Pt) => ({ ...p, x: p.x + dx, y: p.y + dy });
+          setFloorLevels(prev=>prev.map(l=>({
+            ...l,
+            stored: false,
+            tracePoints: drawnInPlace(l, l.tracePage) ? l.tracePoints.map(shift) : l.tracePoints,
+            portions: l.portions.map((part, k)=>drawnInPlace(l, l.portionPages?.[k]) ? part.map(shift) : part),
+            refPoint: l.refPoint && (!l.refPage || l.refPage === currentPageNo || drawnInPlace(l, l.refPage)) ? shift(l.refPoint) : l.refPoint,
+          })));
+        }
       }
       return;
     }
@@ -1811,6 +2289,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
         a: { x: strokeFrom.x, y: strokeFrom.y },
         b: { x: strokeTo.x, y: strokeTo.y },
         lf: parseFloat(lf.toFixed(1)),
+        page: currentPageNo,
+        matchLetter: undefined,
       } : h));
       setHighlightMode(false);
     }
@@ -1818,7 +2298,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
   }
 
   function handleViewerMouseUp(e:React.MouseEvent<HTMLDivElement>) {
-    if (refDragLevelId) { setRefDragLevelId(null); setSnapPreview(null); return; }
+    if (panFrom.current) { panFrom.current = null; setPanning(false); return; }
+    if (refDragLevelId) { setRefDragLevelId(null); refDragKind.current = null; setSnapPreview(null); return; }
     if (!gripMode||!gripStart||!gripCurrent) return;
     const puf=tabScales.elevation.pageUnitsPerFoot;
     if (!puf||puf<=0) { setGripStart(null); setGripCurrent(null); return; }
@@ -1878,7 +2359,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     const lvl=floorLevels.find(l=>l.id===activeLevel);
     if(lvl?.traceMode&&lvl.tracePoints.length>=3) {
       e.preventDefault();
-      const lf=levelFeet(lvl.portions, lvl.tracePoints);
+      const lf=feetOfLevel({ ...lvl, traceClosed: true });
       /* Marked at the moment it closes, from the sheet it was drawn over. */
       const roof=currentPageIsRoofPlan();
       setFloorLevels(prev=>prev.map(l=>l.id===activeLevel?{...l,traceClosed:true,traceMode:false,linealFeet:lf,fromRoofPlan:roof}:l));
@@ -2324,6 +2805,26 @@ export default function TakeoffWorkspaceAdvancedPage() {
      */
     if (depthTab === "quick-bid" || readsItHidden) return null;
     const flags: KorbanGuidanceFlag[] = [];
+
+    /*
+     * A sheet that says Match or Matchline is a piece of a plan, not all of it.
+     *
+     * Asked once per sheet, and only until a match line has been marked on
+     * it - after that the estimator has answered.
+     */
+    if (activeTab === "floor" && viewerUrl && matchPages.has(currentPageNo)) {
+      const markedHere = depthTab === "full-bid"
+        ? highlights.some(h => h.matchLetter && (!h.page || h.page === currentPageNo))
+        : floorLevels.some(l => sectorsOf(l).some(sector => (!sector.page || sector.page === currentPageNo) && Object.keys(sector.matches).length > 0));
+      if (!markedHere) {
+        flags.push({ tone: "note", text: depthTab === "full-bid"
+          ? "Match line on this sheet. Is the plan split across sheets? Swipe the match line, hover it, answer Yes."
+          : "Match line on this sheet. Is the plan split across sheets? Trace this piece, hover its edge on the match line, answer Yes." });
+      }
+    }
+    if (strokeJoin.warnings.length > 0 && depthTab === "full-bid") {
+      strokeJoin.warnings.forEach(text => flags.push({ tone: "warn", text }));
+    }
 
     if (scale.locked && scale.stale) {
       flags.push({ tone:"warn", text:"This job's scale was read off the sheet before a correction and measures long. Set it again, and re-check lengths taken with it." });
@@ -3406,8 +3907,9 @@ export default function TakeoffWorkspaceAdvancedPage() {
             onMouseDown={handleViewerMouseDown}
             onMouseMove={(e)=>{handleHighlightMove(e);handleViewerMouseMove(e);}}
             onMouseUp={(e)=>{handleHighlightUp();handleViewerMouseUp(e);}}
-            onMouseLeave={handleHighlightUp}
-            onDoubleClick={handleViewerDblClick}
+            onMouseLeave={()=>{ handleHighlightUp(); if (panFrom.current) { panFrom.current = null; setPanning(false); } }}
+            onDoubleClick={(e)=>{ if (!onScrollBar(e) && !spaceHeld.current) handleViewerDblClick(e); }}
+            onAuxClick={(e)=>{ if (e.button === 1) e.preventDefault(); }}
             /*
              * One style, not two.
              *
@@ -3528,7 +4030,28 @@ export default function TakeoffWorkspaceAdvancedPage() {
                     * They stay on the key plan, which is where they are
                     * useful from here.
                     */}
-                  {activeTab==="floor"&&!(depthTab==="full-bid"&&highlightsComplete)&&highlights.filter(h=>h.lf>0).map((h,i)=>{
+                  {/* Match lines among the highlights: thick, dashed, lettered. */}
+                  {activeTab==="floor"&&highlights.filter(h=>h.matchLetter&&(h.a.x!==h.b.x||h.a.y!==h.b.y)).map(marked=>{
+                    const h = placeStroke(marked);
+                    if (h === marked && marked.page && marked.page !== currentPageNo) return null;
+                    const mk=1/viewerZoom, mx=(h.a.x+h.b.x)/2, my=(h.a.y+h.b.y)/2;
+                    const label=`MATCH ${marked.matchLetter}`;
+                    return (
+                      <g key={`match-${marked.id}`} opacity={marked.page && marked.page !== currentPageNo ? 0.55 : 1}>
+                        <line x1={h.a.x} y1={h.a.y} x2={h.b.x} y2={h.b.y} stroke="#ffffff" strokeWidth={7*mk} opacity="0.92"/>
+                        <line x1={h.a.x} y1={h.a.y} x2={h.b.x} y2={h.b.y} stroke="#f97316" strokeWidth={5*mk}
+                          strokeDasharray={`${13*mk},${8*mk}`}/>
+                        <rect x={mx-(label.length*3.4+6)*mk} y={my+7*mk} width={(label.length*6.8+12)*mk} height={15*mk}
+                          fill="#0b0907" stroke="#f97316" strokeWidth={0.9*mk}/>
+                        <text x={mx} y={my+18*mk} textAnchor="middle" fontSize={10*mk} fill="#f97316"
+                          fontFamily="monospace" fontWeight="bold">{label}</text>
+                      </g>
+                    );
+                  })}
+                  {activeTab==="floor"&&!(depthTab==="full-bid"&&highlightsComplete)&&highlights.filter(h=>h.lf>0).map((swiped,i)=>{
+                    /* A stroke from a sheet joined to this one by a match
+                       line is drawn where the building continues. */
+                    const h = placeStroke(swiped);
                     /* With a face selected, the rest go quiet. Same idea as
                        the key plan: you can see what you are working on. */
                     const dim = selectedFace !== "" && h.face !== selectedFace;
@@ -3573,29 +4096,22 @@ export default function TakeoffWorkspaceAdvancedPage() {
                     <line x1={strokeFrom.x} y1={strokeFrom.y} x2={strokeTo.x} y2={strokeTo.y}
                       stroke="#fbbf24" strokeWidth={14/viewerZoom} strokeLinecap="round" opacity="0.45" />
                   )}
-                  {activeTab==="floor"&&floorLevels.map(lvl=>{
-                    if(lvl.tracePoints.length<1) return null;
-                    const pts=[...lvl.tracePoints,...(lvl.traceClosed?[lvl.tracePoints[0]]:[])];
+                  {activeTab==="floor"&&floorLevels.map(whole=>{
                     const mk=1/viewerZoom; // markers are in page units, so counter-scale to stay a constant on-screen size
+                    /* A piece of a split level traced on another sheet is not
+                       drawn here as the outline in hand; it floats on its
+                       match line with the other pieces, below. */
+                    const lvl: FloorLevel = drawnInPlace(whole, whole.tracePage) ? whole : { ...whole, tracePoints: [], traceClosed: false };
+                    const extras = levelExtras(whole, mk);
+                    if(lvl.tracePoints.length<1) return extras ? <g key={whole.id}>{extras}</g> : null;
+                    const pts=[...lvl.tracePoints,...(lvl.traceClosed?[lvl.tracePoints[0]]:[])];
                     return (
                       <g key={lvl.id}>
                         {/* A roof plan's perimeter is the line above - it
                             carries the overhang, not the wall at grade - so it
                             draws dashed wherever it is drawn, the way a
                             drafter would put it on paper. */}
-                        {lvl.portions.map((part,k)=>{
-                          const cx = part.reduce((n,p)=>n+p.x,0)/part.length, cy = part.reduce((n,p)=>n+p.y,0)/part.length;
-                          return (
-                            <g key={`part-${k}`}>
-                              <polygon points={part.map(p=>`${p.x},${p.y}`).join(" ")}
-                                fill={lvl.fromRoofPlan?"none":"rgba(249,115,22,0.08)"}
-                                stroke={lvl.color} strokeWidth={1.5*mk}
-                                strokeDasharray={lvl.fromRoofPlan?`${9*mk},${5*mk}`:"none"}/>
-                              <text x={cx} y={cy} textAnchor="middle" fontSize={10*mk} fill={lvl.color}
-                                fontFamily="monospace" fontWeight="bold" opacity="0.8">{String.fromCharCode(65+k)}</text>
-                            </g>
-                          );
-                        })}
+                        {extras}
                         {lvl.tracePoints.length>=2&&(
                           <polyline points={pts.map(p=>`${p.x},${p.y}`).join(" ")}
                             fill={lvl.traceClosed&&!lvl.fromRoofPlan?"rgba(249,115,22,0.08)":"none"}
@@ -3629,6 +4145,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                       crosshair so they're never confused with trace points. */}
                   {activeTab==="floor"&&floorLevels.map(lvl=>{
                     if(!lvl.refPoint) return null;
+                    if(lvl.refPage && !drawnInPlace(lvl, lvl.refPage)) return null;
                     const mk=1/viewerZoom;
                     const {x,y}=lvl.refPoint;
                     const isActive=lvl.id===activeLevel;
@@ -3779,6 +4296,51 @@ export default function TakeoffWorkspaceAdvancedPage() {
                     </g>
                   )}
                 </svg>
+
+                {/*
+                  * The match-line question.
+                  *
+                  * Asked on the edge itself, where the cursor is, in three
+                  * words. Yes marks the edge: no scaffold, a thick dashed
+                  * line, and a letter the other sheet's piece is joined on.
+                  */}
+                {matchAsk&&activeTab==="floor"&&(()=>{
+                  const target = matchTarget();
+                  if (!target) return null;
+                  const btn = "rounded-[2px] border px-2 py-0.5 font-mono text-[10px] font-bold uppercase tracking-[0.08em] transition";
+                  const yes = `${btn} border-orange-500 bg-orange-500 text-black hover:bg-orange-400`;
+                  const plain = `${btn} border-zinc-600 text-zinc-300 hover:border-zinc-400 hover:text-white`;
+                  const heading = "whitespace-nowrap font-mono text-[10px] font-bold uppercase tracking-[0.1em]";
+                  const leave = () => { matchDeclined.current.add(target.key); setMatchAsk(null); };
+                  return (
+                    <div data-match-ask
+                      className="absolute z-20 rounded-[3px] border border-zinc-600 bg-[#0e0d0c] px-2.5 py-2 shadow-xl"
+                      style={{ left: matchAsk.at.x*viewerZoom + 14, top: matchAsk.at.y*viewerZoom - 62 }}
+                      onMouseDown={e=>e.stopPropagation()} onMouseUp={e=>e.stopPropagation()} onClick={e=>e.stopPropagation()}>
+                      {target.letter ? (<>
+                        <p className={`${heading} text-orange-400`}>Match {target.letter}</p>
+                        <div className="mt-1.5 flex gap-1.5">
+                          <button className={plain} onClick={()=>{ target.set(null); leave(); }}>Remove</button>
+                          <button className={plain} onClick={leave}>Keep</button>
+                        </div>
+                      </>) : matchAsk.linking ? (<>
+                        <p className={`${heading} text-zinc-200`}>Connects to</p>
+                        <div className="mt-1.5 flex gap-1.5">
+                          {target.waiting.map(open=>(
+                            <button key={open} className={yes} onClick={()=>{ target.set(open); setMatchAsk(null); }}>Match {open}</button>
+                          ))}
+                          <button className={plain} onClick={()=>{ target.set(nextMatchLetter(target.used)); setMatchAsk(null); }}>New</button>
+                        </div>
+                      </>) : (<>
+                        <p className={`${heading} text-zinc-200`}>Match line?</p>
+                        <div className="mt-1.5 flex gap-1.5">
+                          <button className={yes} onClick={answerMatchYes}>Yes</button>
+                          <button className={plain} onClick={leave}>No</button>
+                        </div>
+                      </>)}
+                    </div>
+                  );
+                })()}
                 {renderingPage&&<div className="absolute inset-0 flex items-center justify-center"><p className="text-xs text-zinc-500 bg-black/60 px-3 py-1.5 rounded-lg">Loading...</p></div>}
               </div>
             )}
@@ -4046,10 +4608,10 @@ export default function TakeoffWorkspaceAdvancedPage() {
                         * which is the whole of the problem this solves.
                         */}
                       <span className="flex-1 truncate font-mono text-[10px] uppercase tracking-[0.08em] text-zinc-300">
-                        {h.lf>0 ? strokeDisplayName(h) : h.label}
+                        {h.matchLetter ? `Match ${h.matchLetter}` : h.lf>0 ? strokeDisplayName(h) : h.label}
                       </span>
-                      <span className={`font-mono text-[10px] ${h.lf>0?"text-yellow-300":"text-zinc-600"}`}>
-                        {h.lf>0?`${h.lf}'`:"\u2014"}
+                      <span className={`font-mono text-[10px] ${h.matchLetter?"text-orange-400":h.lf>0?"text-yellow-300":"text-zinc-600"}`}>
+                        {h.matchLetter ? "no scaffold" : h.lf>0?`${h.lf}'`:"\u2014"}
                       </span>
                       {/*
                         * Flip the face.
@@ -4091,7 +4653,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                           ? "border-yellow-400 bg-yellow-400/20 text-yellow-300"
                           : "border-zinc-800 text-zinc-500 hover:border-yellow-400/40 hover:text-yellow-300"
                       }`}>
-                      {highlightMode&&selected ? "SWIPING \u2014 PRESS AND DRAG" : h.lf>0 ? "RE-SWIPE" : "SWIPE TO MEASURE"}
+                      {highlightMode&&selected ? "SWIPING \u2014 PRESS AND DRAG" : (h.lf>0 || h.matchLetter) ? "RE-SWIPE" : "SWIPE TO MEASURE"}
                     </button>
                     {/*
                       * The height, typed here.
@@ -4207,6 +4769,9 @@ export default function TakeoffWorkspaceAdvancedPage() {
                     Pick the same fixed feature on every level - a column, a grid intersection, a corner.
                     It&apos;s what lines the floors up with each other.
                   </p>
+                  <p className="mb-2 font-mono text-[8px] uppercase leading-relaxed tracking-[0.08em] text-zinc-600">
+                    Drag a point on the sheet: every outline moves with it<br/>Alt + drag, or Move: the point alone
+                  </p>
                   <div className="space-y-1">
                     {floorLevels.map(level=>(
                       <div key={level.id} className="flex items-center gap-1.5">
@@ -4321,13 +4886,13 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
                       {/* Start / Close / Store per level */}
                       <div className="flex gap-1.5" onClick={e=>e.stopPropagation()}>
-                        <button onClick={()=>{setActiveLevel(level.id);setFloorLevels(prev=>prev.map(l=>l.id===level.id?{...l,traceMode:true,tracePoints:[],traceClosed:false,stored:false,linealFeet:levelFeet(l.portions,null)}:l));}}
+                        <button onClick={()=>{setActiveLevel(level.id);setFloorLevels(prev=>prev.map(l=>l.id===level.id?{...l,traceMode:true,tracePoints:[],traceClosed:false,stored:false,tracePage:undefined,traceMatches:{},linealFeet:feetOfLevel({...l,tracePoints:[],traceClosed:false})}:l));}}
                           className={`flex-1 rounded-lg border px-2 py-1.5 text-[9px] font-bold transition ${level.traceMode&&!level.traceClosed?"border-blue-500 bg-blue-500/15 text-blue-300":"border-zinc-700 text-zinc-500 hover:border-blue-500/40 hover:text-blue-300"}`}>
                           Start
                         </button>
                         <button onClick={()=>{
                           if(level.tracePoints.length>=3){
-                            const lf=levelFeet(level.portions, level.tracePoints);
+                            const lf=feetOfLevel({ ...level, traceClosed: true });
                             setFloorLevels(prev=>prev.map(l=>l.id===level.id?{...l,traceClosed:true,traceMode:false,linealFeet:lf}:l));
                           }
                         }}
@@ -4356,7 +4921,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                               <div key={k} className="flex items-center justify-between gap-2 font-mono text-[9px] text-zinc-500">
                                 <span>Portion {String.fromCharCode(65+k)}</span>
                                 <span className="flex items-center gap-2">
-                                  <span className="text-zinc-400">{levelFeet([part], null)} LF</span>
+                                  <span className="text-zinc-400">{outlineFeet(part, level.portionMatches?.[k], level.portionPages?.[k])} LF{level.portionPages?.[k] ? ` \u00b7 sht ${level.portionPages[k]}` : ""}</span>
                                   <button onClick={()=>removePortion(level.id,k)} title="Remove this portion only"
                                     className="text-zinc-600 hover:text-red-400">&times;</button>
                                 </span>
@@ -4365,7 +4930,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                             <div className="flex items-center justify-between gap-2 font-mono text-[9px] text-zinc-500">
                               <span>Portion {String.fromCharCode(65+level.portions.length)}</span>
                               <span className="text-zinc-400">
-                                {level.traceClosed&&level.tracePoints.length>=3 ? `${levelFeet([level.tracePoints], null)} LF` : level.traceMode ? "tracing..." : "not traced"}
+                                {level.traceClosed&&level.tracePoints.length>=3 ? `${outlineFeet(level.tracePoints, level.traceMatches, level.tracePage)} LF${level.tracePage ? ` \u00b7 sht ${level.tracePage}` : ""}` : level.traceMode ? "tracing..." : "not traced"}
                               </span>
                             </div>
                           </>)}
@@ -4375,6 +4940,31 @@ export default function TakeoffWorkspaceAdvancedPage() {
                             className="w-full rounded-lg border border-zinc-700 px-2 py-1.5 text-[9px] font-bold text-zinc-400 transition hover:border-orange-500/40 hover:text-orange-300 disabled:opacity-30">
                             + Add portion
                           </button>
+                          {/* Match lines on this level: which are joined, which
+                              still wait for their other side, and anything
+                              about a join that looks off. */}
+                          {(()=>{
+                            const sectors = sectorsOf(level);
+                            if (!sectors.some(sector=>Object.keys(sector.matches).length>0)) return null;
+                            if (!sectors.every(sector=>pufOfPage(sector.page)>0)) return null;
+                            const joined = joinSectors(sectors, pufOfPage);
+                            const letters = Array.from(new Set(sectors.flatMap(sector=>Object.values(sector.matches)))).sort();
+                            return (
+                              <div className="grid gap-0.5 font-mono text-[9px]">
+                                {letters.map(letter=>(
+                                  <div key={letter} className="flex items-center justify-between gap-2">
+                                    <span className="text-orange-400">Match {letter}</span>
+                                    <span className={joined.unpaired.includes(letter) ? "text-amber-300/80" : "text-emerald-400/90"}>
+                                      {joined.unpaired.includes(letter) ? "no other side yet" : "joined"}
+                                    </span>
+                                  </div>
+                                ))}
+                                {joined.warnings.map((warning, w)=>(
+                                  <p key={w} className="font-sans text-[10px] leading-snug text-amber-300/90">{warning}</p>
+                                ))}
+                              </div>
+                            );
+                          })()}
                         </div>
                       )}
 
@@ -4386,7 +4976,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                         </button>
                       )}
                       {level.traceMode&&!level.traceClosed&&(
-                        <p className="font-mono text-[8px] uppercase tracking-[0.1em] text-zinc-600">Hold Alt to place a point with no snap</p>
+                        <p className="font-mono text-[8px] uppercase tracking-[0.1em] leading-relaxed text-zinc-600">Hold Alt to place a point with no snap<br/>Hold Space and drag to slide the sheet</p>
                       )}
                     </div>
                   );

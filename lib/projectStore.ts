@@ -148,6 +148,19 @@ export type StoredFullOverlayRow = {
    * null, carries the level's largest outline and its whole footage.
    */
   portionOf?: number | null;
+  /**
+   * Match lines. A floor cut across sheets is saved joined: this row's points
+   * are the building as it stands. `openOutline` says the last point does not
+   * run back to the first - a match line with nothing on its other side was
+   * taken out there, and carries no scaffold. `insideOutline` says the
+   * scaffold stands inside this run's own closure, as round a courtyard the
+   * join enclosed. `sectors` are the pieces as they were traced, sheet by
+   * sheet, kept so the takeoff can open them again.
+   */
+  openOutline?: boolean;
+  insideOutline?: boolean;
+  sectors?: { points: StoredPoint[]; page: number; matches: Record<number, string> }[];
+  sectorRef?: { point: StoredPoint; page: number } | null;
 };
 
 export type StoredElevationReference = {
@@ -225,6 +238,18 @@ export type StoredHighlight = {
    * re-derivation does not quietly undo him.
    */
   faceLocked?: boolean;
+  /** The sheet it was swiped on. */
+  page?: number;
+  /**
+   * Set when this stroke is a match line, not a wall.
+   *
+   * A plan cut across sheets is swiped on each, and the cut itself is swiped
+   * and marked with a letter. It carries no scaffold - its length is held at
+   * zero, which is what everything that counts strokes already skips - and
+   * the stroke with the same letter on the other sheet says how the two
+   * sheets sit together.
+   */
+  matchLetter?: string;
 };
 
 export type StoredCourtyardFace = {
@@ -1066,6 +1091,20 @@ function normalizeFullOverlayRow(value: unknown): StoredFullOverlayRow | null {
     // so nothing breaks; it just means that level isn't yet stackable.
     alignedPoints: alignedPoints.length ? alignedPoints : points,
     portionOf: typeof value.portionOf === "number" ? value.portionOf : null,
+    ...(value.openOutline ? { openOutline: true } : {}),
+    ...(value.insideOutline ? { insideOutline: true } : {}),
+    ...(Array.isArray(value.sectors) && value.sectors.length > 0 ? {
+      sectors: value.sectors.filter(isRecord).map((piece) => ({
+        points: Array.isArray(piece.points) ? piece.points.map(normalizePoint).filter((point): point is StoredPoint => point !== null) : [],
+        page: asNumber(piece.page, 0),
+        matches: isRecord(piece.matches)
+          ? Object.fromEntries(Object.entries(piece.matches).filter(([, letter]) => typeof letter === "string" && letter)) as Record<number, string>
+          : {},
+      })),
+      sectorRef: isRecord(value.sectorRef) && normalizePoint(value.sectorRef.point)
+        ? { point: normalizePoint(value.sectorRef.point) as StoredPoint, page: asNumber(value.sectorRef.page, 0) }
+        : null,
+    } : {}),
   };
 }
 

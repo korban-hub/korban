@@ -10,6 +10,7 @@ import { buildPhaseReport, calculateQuantityEngine, TIER_CAPABILITIES, computeCo
 import { getBackendSettings, getStockItem, governingFinishRule } from "@/lib/backendStore";
 import { strokeDisplayName, type StoredHighlight } from "@/lib/projectStore";
 import SectionDrawing, { type SectionSummary } from "@/components/section-drawing";
+import { joinedStrokes } from "@/lib/matchLines";
 import { readInsets, setOut, setOutRuns, type BaySpan, type LegResult, type PlanPoint, type SegmentLegs } from "@/lib/scaffoldSetOut";
 import { buildScaffoldModel, hatchBoardPart, pickHatchBays, type LegStack, type ScaffoldModel } from "@/lib/scaffoldModel";
 import { buildScaffoldGroup, disposePalette, workingPalette, FEET } from "@/lib/scaffoldScene";
@@ -1123,8 +1124,21 @@ export default function SetScaffoldV2Inner() {
     return rows
       .filter(r => r.portionOf === key.id && (r.points?.length ?? 0) >= 3)
       /* In the building's shared position, the same as the outline it sits beside. */
-      .map(r => ({ id: r.id, points: ((r.alignedPoints?.length ? r.alignedPoints : r.points) as PlanPoint[]).filter(isFinitePoint) }))
+      .map(r => ({
+        id: r.id,
+        points: ((r.alignedPoints?.length ? r.alignedPoints : r.points) as PlanPoint[]).filter(isFinitePoint),
+        /* From a level joined on match lines: a run left open where a match
+           line was taken out, or one the scaffold stands inside of. */
+        open: Boolean(r.openOutline),
+        inside: Boolean(r.insideOutline),
+      }))
       .filter(r => r.points.length >= 3);
+  }, [elevation, tracedApplies]);
+  /** The key outline itself, when a match line left it open or turned inside out. */
+  const keyShape = useMemo(() => {
+    const rows = elevation?.overlayGeometry?.fullOverlayRows ?? [];
+    const key = rows.find(r => r.isKeyFloor && r.portionOf == null) ?? rows.find(r => r.portionOf == null);
+    return { open: tracedApplies && Boolean(key?.openOutline), inside: tracedApplies && Boolean(key?.insideOutline) };
   }, [elevation, tracedApplies]);
   const keyPortionIds = useMemo(() => new Set(keyPortions.map(p => p.id)), [keyPortions]);
 
@@ -1377,7 +1391,8 @@ export default function SetScaffoldV2Inner() {
       frameWidthFt: scaffoldWidthFt,
       bayFt: bayLengthFt,
       standoffFt: legStandoffFt,
-      interiorWalls,
+      interiorWalls: keyShape.inside ? outline.map((_, i) => i) : interiorWalls,
+      open: keyShape.open,
       standardBays: [...STANDARD_BAY_LENGTHS],
       turnaround: turnaroundBays,
       curveBayFt,
@@ -1392,12 +1407,14 @@ export default function SetScaffoldV2Inner() {
       frameWidthFt: scaffoldWidthFt,
       bayFt: bayLengthFt,
       standoffFt: legStandoffFt,
+      open: part.open,
+      interiorWalls: part.inside ? part.points.map((_, i) => i) : undefined,
       standardBays: [...STANDARD_BAY_LENGTHS],
       turnaround: turnaroundBays,
       curveBayFt,
     }));
     return [...main, ...rest];
-  }, [outline, keyPortions, scaffoldWidthFt, bayLengthFt, scaleOk, effPuf, interiorWalls, legStandoffFt, turnaroundBays, curveBayFt, curveSides]);
+  }, [outline, keyPortions, keyShape, scaffoldWidthFt, bayLengthFt, scaleOk, effPuf, interiorWalls, legStandoffFt, turnaroundBays, curveBayFt, curveSides]);
 
   /*
    * Strokes that meet are one scaffold turning a corner, and it is set out by
@@ -1570,8 +1587,11 @@ export default function SetScaffoldV2Inner() {
       return { frames, jackIn: mk?.screwJackExtensionIn ?? 0 };
     };
     const walls = [
-      ...(outline.length >= 3 ? outline.map((p, i) => ({ a: p, b: outline[(i + 1) % outline.length], heightFt: elevation?.wallHeight ?? 0 })) : []),
-      ...keyPortions.flatMap(part => part.points.map((p, i) => ({ a: p, b: part.points[(i + 1) % part.points.length], heightFt: elevation?.wallHeight ?? 0 }))),
+      /* An open outline has no wall from its last point back to its first: that was a match line. */
+      ...(outline.length >= 3 ? outline.map((p, i) => ({ a: p, b: outline[(i + 1) % outline.length], heightFt: elevation?.wallHeight ?? 0 }))
+        .filter((_, i) => !(keyShape.open && i === outline.length - 1)) : []),
+      ...keyPortions.flatMap(part => part.points.map((p, i) => ({ a: p, b: part.points[(i + 1) % part.points.length], heightFt: elevation?.wallHeight ?? 0 }))
+        .filter((_, i) => !(part.open && i === part.points.length - 1))),
       ...drawnRuns.map(r => ({ a: r.a, b: r.b, heightFt: r.heightFt })),
     ];
     return buildScaffoldModel({
@@ -1754,7 +1774,13 @@ export default function SetScaffoldV2Inner() {
          */
         // Only a tier built on strokes lays runs from them.
         const strokeTier = (TIER_CAPABILITIES[raw.activeTier] ?? TIER_CAPABILITIES["korban-bid"]).overlayFrom === "highlights";
-        const allStrokes = strokeTier ? (raw.highlights ?? []) : [];
+        /* A plan cut across sheets was swiped sheet by sheet. Its strokes are
+           brought together on their match lines first, so a wall that ran
+           across the cut is laid out as one wall. A job with no match lines
+           comes back exactly as it was stored. */
+        const kept = raw.scale as { pageUnitsPerFoot?: number; pages?: Record<number, { pageUnitsPerFoot?: number }> } | null;
+        const pagePuf = (page: number) => kept?.pages?.[page]?.pageUnitsPerFoot || kept?.pageUnitsPerFoot || 1;
+        const allStrokes = strokeTier ? joinedStrokes(raw.highlights ?? [], pagePuf) : [];
         /*
          * A stroke with no height is not a run.
          *

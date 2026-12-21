@@ -447,7 +447,191 @@ function labelsNearNumber(rows: Placed[], num: Placed, width: number, height: nu
  * tag; the rest are offered for a human to place, because the one outcome
  * worth avoiding is a sheet filed wrong in silence.
  */
+// ----------------------------------------------------------------------
+// The sheet's own title
+// ----------------------------------------------------------------------
+//
+// Measured against two more sets, a design review set with no sheet numbers
+// at all and a residential set whose titles break across two lines, the
+// reading below failed in the same way on both: it went looking for words
+// like "plan" and "elevation" anywhere near the title block and filed the
+// sheet on whatever it met first - a note saying "see elevation", a detail
+// called "downspout - plan". The sheet's actual title was on the page the
+// whole time, in the largest type in the title block, saying exactly what the
+// sheet was.
+//
+// So the title is read first, whole, and it decides. A takeoff wants two
+// kinds of sheet and no others: a plan of a floor, and the outside of the
+// building in elevation. A title that names one of those files the sheet.
+// A title that names anything else - a site plan, a fire access plan, a
+// ceiling plan, enlarged units, interior elevations, details - settles it the
+// other way, and nothing lower on the page is allowed to overrule it.
+
+type TitleKind = "floor" | "roof" | "elevation" | "section" | "reject";
+
+/* Plans that are not a plan of a floor. Whole words, so COMPOSITE is not a
+   SITE plan and COMMUNITY is not a UNIT plan. */
+const NOT_A_FLOOR_PLAN = new RegExp(
+  "\\b(SITE|FIRE|ENLARGED|UNITS?|REFLECTED|CEILING|RCP|LANDSCAPE|PLANTING|IRRIGATION|GRADING|DRAINAGE|" +
+  "UTILITY|UTILITIES|ELECTRICAL|POWER|LIGHTING|MECHANICAL|MECH|HVAC|PLUMBING|MEP|GAS|FRAMING|FOUNDATION|" +
+  "STRUCTURAL|FINISH|FINISHES|FURNITURE|EQUIPMENT|EGRESS|EXITING|EXIT|LIFE SAFETY|CODE|ACCESSIBILITY|ACCESSIBLE|" +
+  "SIGNAGE|SLAB|KEY|ELEVATOR|STAIRS?|LAYOUT|AREA|STRIPING|EROSION|STORMWATER|STORM|SURVEY|PHASING|LOGISTICS|WATERPROOFING|PAVING|" +
+  "HARDSCAPE|TREE|VICINITY|LOCATION|DETAILS?|SCHEDULES?|DEMOLITION ONLY)\\b",
+);
+const FLOOR_WORDS = new RegExp(
+  "\\b(FLOOR|FLOORS|LEVEL|LEVELS|GROUND|BASEMENT|PODIUM|MEZZANINE|STORY|GARAGE|PENTHOUSE|TERRACE|OVERALL|COMPOSITE|" +
+  "FIRST|SECOND|THIRD|FOURTH|FIFTH|SIXTH|SEVENTH|EIGHTH|NINTH|TENTH|\\d+(ST|ND|RD|TH)|L\\d+)\\b",
+);
+/* Elevations of something inside the building, or of one part of it. */
+const NOT_AN_EXTERIOR_ELEVATION =
+  /\b(INTERIOR|ENLARGED|UNITS?|CASEWORK|MILLWORK|KITCHEN|BATH|BATHROOM|RESTROOM|TOILET|STAIR|STAIRS|ELEVATOR|DOOR|DOORS|WINDOW|WINDOWS|STOREFRONT|SIGNAGE|PARTITION|FINISH|LOBBY|CORRIDOR|AMENITY|DETAILS?)\b/;
+const EXTERIOR_WORDS =
+  /\b(EXTERIOR|BUILDING|NORTH|SOUTH|EAST|WEST|FRONT|REAR|SIDE|STREET|COURTYARD|OVERALL)\b/;
+/* Lines that sit in a title block and carry a drawing word without naming the sheet. */
+const NOT_A_TITLE = /\b(KEY PLAN|PLAN CHECK|PLAN NORTH|PLAN REVIEW|PLAN NOTES|SEE|PER|REFER|INSTALL|PROVIDE|SHALL|NOTE|CONTRACTOR|SHEET NO|THESE|THIS|ARE|CONSIDERED|ANY|NOT|WITHOUT|WRITTEN)\b/;
+
+/* Sheets numbered for another trade - civil, landscape, structural,
+   mechanical, electrical, plumbing, fire, interiors - are never the
+   architect's floor plans or elevations, whatever their notes say. */
+const OTHER_TRADE_SHEET = /^(C|L|LC|LI|LP|LS|S|SN|M|MP|E|EL|P|FP|FA|FS|TE|T|ID|I|K|Q|AV|IT|SH|H|D)[-.\s]?\d/i;
+
+function kindOfTitle(title: string, compassViews: number): { kind: TitleKind | null; weak?: boolean; why: string } {
+  const t = title.toUpperCase();
+  if (/\bELEVATIONS?\b/.test(t)) {
+    if (NOT_AN_EXTERIOR_ELEVATION.test(t)) return { kind: "reject", why: "interior or enlarged elevations" };
+    /* "ELEVATIONS GRADING PLAN" is a civil sheet of ground elevations. */
+    if (/\bPLANS?\b/.test(t) && NOT_A_FLOOR_PLAN.test(t)) return { kind: "reject", why: "not a floor plan" };
+    if (EXTERIOR_WORDS.test(t)) return { kind: "elevation", why: "titled as exterior elevations" };
+    /* A bare "ELEVATIONS" says nothing about inside or out. The drawings on
+       the sheet do: two or more named for a compass face is the outside. */
+    if (compassViews >= 2) return { kind: "elevation", why: "elevations of named faces" };
+    return { kind: "elevation", weak: true, why: "elevations - check it is the exterior" };
+  }
+  if (/\bPLANS?\b/.test(t)) {
+    if (NOT_A_FLOOR_PLAN.test(t)) return { kind: "reject", why: "not a floor plan" };
+    if (/\bROOF\b/.test(t)) return { kind: "roof", why: "titled as a roof plan" };
+    if (FLOOR_WORDS.test(t)) return { kind: "floor", why: "titled as a floor plan" };
+    return { kind: null, why: "" };
+  }
+  if (/\bSECTIONS?\b/.test(t)) {
+    if (/\b(WALL|DETAILS?|STAIR|ELEVATOR|ENLARGED|TYPICAL|SITE)\b/.test(t)) return { kind: "reject", why: "wall or detail sections" };
+    if (/\b(BUILDING|OVERALL|LONGITUDINAL|TRANSVERSE|CROSS)\b/.test(t)) return { kind: "section", why: "titled as building sections" };
+    /* A sheet titled plainly "SECTIONS" is nearly always the building's. */
+    return { kind: "section", weak: true, why: "sections - check they are of the building" };
+  }
+  return { kind: null, why: "" };
+}
+
+/**
+ * Puts text back into the lines it was printed as.
+ *
+ * A title reaches us in pieces: "FLOOR PLAN -" and "EXISTING AND DEMO" on
+ * the line beneath, or "EXTERIOR ELEVATIONS" and "- PARKING" beside it. Pieces
+ * of the same type size are joined when one follows the other on a line, or
+ * sits directly under it.
+ */
+function assemble(rows: Placed[]): { text: string; size: number; x: number; y: number }[] {
+  /* Some exports print the title block twice, one copy on top of the other.
+     A second copy of the same words in the same place is not more title. */
+  const seen: Placed[] = [];
+  const pool = rows.filter((r) => r.size > 0).slice().sort((a, b) => b.y - a.y || a.x - b.x).filter((r) => {
+    const twin = seen.some((k) => k.text === r.text && Math.abs(k.x - r.x) < r.size * 2 && Math.abs(k.y - r.y) < r.size * 2);
+    if (!twin) seen.push(r);
+    return !twin;
+  });
+  const used = new Set<number>();
+  const out: { text: string; size: number; x: number; y: number }[] = [];
+  const widthOf = (r: Placed) => r.text.length * r.size * 0.55;
+  for (let i = 0; i < pool.length; i++) {
+    if (used.has(i)) continue;
+    used.add(i);
+    const parts = [pool[i]];
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (let j = 0; j < pool.length; j++) {
+        if (used.has(j)) continue;
+        const c = pool[j];
+        const fits = parts.some((p) => {
+          if (Math.abs(c.size - p.size) > p.size * 0.12) return false;
+          const sameLine = Math.abs(c.y - p.y) < p.size * 0.5;
+          if (sameLine) {
+            const gap = c.x >= p.x ? c.x - (p.x + widthOf(p)) : p.x - (c.x + widthOf(c));
+            return gap < p.size * 3;
+          }
+          const below = Math.abs(p.y - c.y);
+          return below <= p.size * 1.9 && Math.abs(c.x - p.x) < p.size * 10;
+        });
+        if (fits) { parts.push(c); used.add(j); grew = true; }
+      }
+    }
+    parts.sort((a, b) => (Math.abs(b.y - a.y) > a.size * 0.5 ? b.y - a.y : a.x - b.x));
+    out.push({
+      text: parts.map((p) => p.text).join(" ").replace(/\s+/g, " ").trim(),
+      size: Math.max(...parts.map((p) => p.size)),
+      x: Math.min(...parts.map((p) => p.x)),
+      y: Math.max(...parts.map((p) => p.y)),
+    });
+  }
+  return out;
+}
+
+/**
+ * What the sheet's own title says it is.
+ *
+ * Looks only where a title block lives - the strip along the bottom of the
+ * sheet and the strip down its right side - and only at the largest lines
+ * there that name a drawing. Null when no such line exists, which leaves the
+ * sheet to the older reading below.
+ */
+function readSheetTitle(rows: Placed[], width: number, height: number):
+  { kind: TitleKind; weak?: boolean; title: string; why: string } | null {
+  if (!(width > 0) || !(height > 0)) return null;
+  const block = rows.filter((r) => r.y < height * 0.12 || r.x > width * 0.85);
+  const lines = assemble(block)
+    .filter((l) => /\b(PLANS?|ELEVATIONS?|SECTIONS?|DETAILS?|SCHEDULES?|NOTES|COVER|INDEX|LEGEND|VIEWS?|DIAGRAMS?)\b/i.test(l.text))
+    .filter((l) => !NOT_A_TITLE.test(l.text.toUpperCase()) && l.text.length <= 90);
+  if (lines.length === 0) return null;
+  const top = Math.max(...lines.map((l) => l.size));
+  const titles = lines.filter((l) => l.size >= top * 0.8).sort((a, b) => b.size - a.size);
+  /* Drawings on the sheet named for a compass face - what tells a sheet of
+     exterior elevations from a sheet of interior ones when the title is bare. */
+  const compassViews = new Set(
+    assemble(rows.filter((r) => r.size >= top * 0.4))
+      .map((l) => l.text.toUpperCase().match(/\b(NORTH|SOUTH|EAST|WEST)\b[^.]{0,24}\bELEVATION\b/)?.[1])
+      .filter(Boolean),
+  ).size;
+  const read = titles.map((l) => ({ line: l, verdict: kindOfTitle(l.text, compassViews) }));
+  const refused = read.find((r) => r.verdict.kind === "reject");
+  if (refused) return { kind: "reject", title: refused.line.text, why: refused.verdict.why };
+  const named = read.find((r) => r.verdict.kind !== null);
+  if (named && named.verdict.kind) {
+    return { kind: named.verdict.kind, weak: named.verdict.weak, title: named.line.text, why: named.verdict.why };
+  }
+  /* A title that names a drawing, and not one a takeoff uses: a cover sheet,
+     a page of details, a schedule, general notes. */
+  return { kind: "reject", title: titles[0].text, why: "not a floor plan or an exterior elevation" };
+}
+
+/* Set when the sheet's own title decided the reading. */
+let titleDecided = false;
+
+/**
+ * Only a sheet's own title is trusted enough to file it without asking.
+ * Every other reading - words near the sheet number, the series the number
+ * falls in - is a guess, and a guess is offered, never taken.
+ */
 export function classifySheet(
+  pageNumber: number,
+  items: (string | SheetTextItem)[],
+  page?: { width?: number; height?: number; rotation?: number },
+): SheetGuess {
+  titleDecided = false;
+  const guess = readSheet(pageNumber, items, page);
+  return titleDecided || guess.confidence === "low" ? guess : { ...guess, confidence: "low" };
+}
+
+function readSheet(
   pageNumber: number,
   items: (string | SheetTextItem)[],
   page?: { width?: number; height?: number; rotation?: number },
@@ -498,6 +682,42 @@ export function classifySheet(
      matched whole and found at title-block size. */
   if (num && !num.prefix.startsWith("A") && OTHER_DISCIPLINES.includes(num.prefix)) {
     return { ...blank, sheetNumber, reason: `${num.prefix} discipline, not architectural` };
+  }
+
+  // -- Layer zero: the sheet's own title -------------------------------
+  /*
+   * Read first, and final where it speaks.
+   *
+   * Floor plans and exterior elevations are filed. A roof plan or a building
+   * section is named but only offered - useful on some jobs, not part of
+   * every takeoff. Anything else the title names is left out of the index
+   * altogether, however many times the words "plan" or "elevation" turn up
+   * in its notes.
+   */
+  if (sheetNumber && OTHER_TRADE_SHEET.test(sheetNumber) && !/^A/i.test(sheetNumber)) {
+    return { ...blank, sheetNumber, reason: "another trade's sheet" };
+  }
+  const own = rotation === 0 ? readSheetTitle(rows, width, height) : null;
+  if (own) {
+    if (own.kind === "reject") {
+      return { ...blank, sheetNumber, title: tidyTitle(own.title), reason: own.why };
+    }
+    titleDecided = true;
+    const tag: SheetTag = own.kind === "floor" ? "Floor Plan" : own.kind === "roof" ? "Roof Plan"
+      : own.kind === "elevation" ? "Elevation View" : "Section View";
+    const lines = assemble(rows.filter((r) => r.size > 0));
+    const scale = findScale(lines.map((l) => ({ text: l.text, size: l.size, x: l.x, y: l.y })));
+    return {
+      ...blank,
+      tag,
+      confidence: (own.kind === "floor" || own.kind === "elevation") && !own.weak ? "high" : "low",
+      sheetNumber,
+      title: tidyTitle(own.title),
+      scaleLabel: scale.label,
+      pageUnitsPerFootHint: scale.unitsPerFoot,
+      face: faceIn(tag, own.title),
+      reason: own.why,
+    };
   }
 
   /*
