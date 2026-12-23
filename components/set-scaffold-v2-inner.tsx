@@ -94,6 +94,8 @@ function computeOutwardNormal(
   if (sits === "exterior") return outward;
   return { x: -outward.x, y: -outward.y };
 }
+/** Runs that are a traced level's straight wall between two match lines. They stand to the level's height. */
+const MATCH_WALL = "match-wall-";
 function getPrimaryGeometryPoints(elev: ProjectElevation | null): PlanPoint[] {
   const g = elev?.overlayGeometry; if (!g) return [];
   if (g.tracedPerimeter?.length >= 3) return g.tracedPerimeter;
@@ -1425,6 +1427,13 @@ export default function SetScaffoldV2Inner() {
    * tick inside the building at every inside one. A stroke that meets nothing
    * still stands alone, below.
    */
+  /* A match-line wall is part of the traced level: it follows the level's height. */
+  const levelHeightFt = elevation?.wallHeight ?? 0;
+  useEffect(() => {
+    setDrawnRuns(prev => prev.some(r => r.id.startsWith(MATCH_WALL) && r.heightFt !== levelHeightFt)
+      ? prev.map(r => (r.id.startsWith(MATCH_WALL) ? { ...r, heightFt: levelHeightFt } : r))
+      : prev);
+  }, [levelHeightFt]);
   const strokeSetOut = useMemo(() => {
     if (!scaleOk || effPuf <= 0 || bayLengthFt <= 0 || drawnRuns.length === 0) return { segments: [], singles: [] };
     return setOutRuns(
@@ -1807,6 +1816,29 @@ export default function SetScaffoldV2Inner() {
               sitsInterior: false,
             })),
             ...prev.filter(run => !strokeIds.has(run.id)),
+          ]);
+        }
+        /*
+         * A straight exterior wall left between two match lines.
+         *
+         * On a plan cut across three sheets the middle sheet shows nothing
+         * but the walls running through it, each ending on a match line at
+         * both ends. Until those match lines are connected such a wall is two
+         * points and no more - not an outline the engine can walk, so it got
+         * no legs at all. It is a wall like any other: it comes in as a
+         * straight run at the level's height, the way a drawn run does.
+         */
+        if (raw && !strokeTier) {
+          const tierNow = { ...raw, ...readTier(raw, raw.activeTier ?? getEstimateDepth()) };
+          const rowsNow = tierNow.overlayGeometry?.fullOverlayRows ?? [];
+          const keyRow = rowsNow.find(r => r.isKeyFloor && r.portionOf == null) ?? rowsNow.find(r => r.portionOf == null);
+          const walls = (keyRow ? rowsNow.filter(r => (r.id === keyRow.id || r.portionOf === keyRow.id) && r.openOutline) : [])
+            .map(r => ({ id: `${MATCH_WALL}${r.id}`, pts: ((r.alignedPoints?.length ? r.alignedPoints : r.points) as PlanPoint[]).filter(isFinitePoint) }))
+            .filter(w => w.pts.length === 2);
+          const wallIds = new Set(walls.map(w => w.id));
+          setDrawnRuns(prev => [
+            ...walls.map(w => ({ id: w.id, a: { ...w.pts[0] }, b: { ...w.pts[1] }, heightFt: tierNow.wallHeight ?? 0, sitsInterior: false })),
+            ...prev.filter(run => !run.id.startsWith(MATCH_WALL) && !wallIds.has(run.id)),
           ]);
         }
         setElevationSource(getActiveElevationSource());

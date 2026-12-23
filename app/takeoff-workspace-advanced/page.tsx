@@ -13,7 +13,7 @@ import {
   assignStrokeFaces, groupStrokesByFace, strokeDisplayName, FACE_ORDER, computeFrameMakeup, DEPTH_ORDER, getActiveElevation, getActiveProject, getEstimateDepth, planksPerBayForWidth, saveActiveElevation, setEstimateDepth, type EstimateDepth } from "@/lib/projectStore";
 import { clearPlanSheet, loadPlanSheet, savePlanPage, savePlanSheet } from "@/lib/planStore";
 import { classifySheet, isPlanTag, usefulSheets, type SheetGuess } from "@/lib/sheetIndex";
-import { carryStroke, floatPoint, floatSector, joinSectors, joinStrokePages, nextMatchLetter, openMatchLetters, openStrokeLetters, type MatchSector } from "@/lib/matchLines";
+import { carryStroke, floatPoint, floatSector, joinSectors, joinedStrokes, joinStrokePages, nextMatchLetter, openMatchLetters, openStrokeLetters, type MatchSector } from "@/lib/matchLines";
 import { getBackendSettings } from "@/lib/backendStore";
 import QuickBidForm from "@/components/quick-bid-form";
 
@@ -1938,7 +1938,10 @@ export default function TakeoffWorkspaceAdvancedPage() {
         sectors: sectors.map(sector => ({ points: sector.points, page: sector.page, matches: sector.matches })),
         sectorRef: level.refPoint ? { point: level.refPoint, page: level.refPage ?? 0 } : null,
       };
-      return joined.chains.map((chain, k) => {
+      /* A piece with corners goes first, so the outline the level is known by
+         is never a lone straight wall while a fuller piece exists. */
+      const chains = [...joined.chains].sort((x, y) => Number(y.points.length >= 3) - Number(x.points.length >= 3));
+      return chains.map((chain, k) => {
         const pts = scaled(chain.points);
         const shape = { points: pts, alignedPoints: pts, closed: !chain.open, openOutline: chain.open, insideOutline: chain.inside };
         return k === 0
@@ -4375,7 +4378,10 @@ export default function TakeoffWorkspaceAdvancedPage() {
                 * when Full Bid lost that tab; it belongs with the strokes.
                 */}
               {(() => {
-                const swiped = highlights.filter(h=>h.lf>0);
+                /* A plan cut across sheets is drawn as the one building it
+                   is: each sheet's strokes carried into place on their match
+                   lines, the same way Set Scaffold lays them out. */
+                const swiped = joinedStrokes(highlights, pufOfPage).filter(h=>h.lf>0);
                 if (swiped.length === 0) return null;
                 const xs = swiped.flatMap(h=>[h.a.x,h.b.x]);
                 const ys = swiped.flatMap(h=>[h.a.y,h.b.y]);

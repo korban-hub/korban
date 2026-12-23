@@ -292,6 +292,15 @@ export default function ScopeScrubPage() {
   /** Bumped when the document's text is read again, so the search runs again. */
   const [textVersion, setTextVersion] = useState(0);
   const searchInput = useRef<HTMLInputElement>(null);
+  /**
+   * Words flagged from the search, for this sitting only.
+   *
+   * The standard keywords are the office's list and live in the back end.
+   * A word flagged here is one somebody wanted kept in view while reading
+   * this document: it is held on the page and nowhere else, so leaving
+   * Scope Scrub drops it and the next visit starts from the standard list.
+   */
+  const [flagged, setFlagged] = useState<string[]>([]);
 
   /** Writes the list of scrubs to wherever this page is working: the job, or this machine. */
   function writeScrubs(next: ScopeScrubRecord[]) {
@@ -730,12 +739,41 @@ export default function ScopeScrubPage() {
               {query && (
                 <button onClick={() => setQuery("")} className="font-mono text-[10px] text-zinc-600 hover:text-zinc-300">Clear</button>
               )}
+              {found && found.total > 0 && !flagged.some((w) => w.toLowerCase() === query.trim().toLowerCase()) && (
+                <button
+                  onClick={() => setFlagged((prev) => [...prev, query.trim()])}
+                  className="rounded border border-orange-500/40 bg-orange-500/10 px-2 py-1 font-mono text-[10px] text-orange-200 transition hover:border-orange-500"
+                  title="Keep this word in view until you leave Scope Scrub"
+                >
+                  + Flag word
+                </button>
+              )}
               {found && (
                 <span className="font-mono text-[10px] text-zinc-500">
                   {found.total === 0 ? "not in this document" : `${found.total} place${found.total === 1 ? "" : "s"} · ${new Set(found.hits.map((h) => h.page)).size} page${new Set(found.hits.map((h) => h.page)).size === 1 ? "" : "s"}`}
                 </span>
               )}
             </div>
+            {flagged.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-900 px-3 py-2">
+                <span className="font-mono text-[9.5px] uppercase tracking-[0.18em] text-zinc-600">Flagged this sitting</span>
+                {flagged.map((word) => {
+                  const count = pageText ? searchPages(pageText, word).total : null;
+                  const lit = word.toLowerCase() === query.trim().toLowerCase();
+                  return (
+                    <span key={word} className={`inline-flex items-center rounded border font-mono text-[10px] ${lit ? "border-orange-500 bg-orange-500/10 text-orange-200" : "border-zinc-800 text-zinc-300"}`}>
+                      <button onClick={() => setQuery(word)} className="px-2 py-0.5 hover:text-white" title="Show where this word is">
+                        {word}{count !== null && <span className="ml-1.5 text-zinc-500">{count}</span>}
+                      </button>
+                      <button onClick={() => setFlagged((prev) => prev.filter((w) => w !== word))} className="border-l border-zinc-800 px-1.5 py-0.5 text-zinc-600 hover:text-zinc-200" aria-label={`Remove ${word}`}>
+                        {"\u00d7"}
+                      </button>
+                    </span>
+                  );
+                })}
+                <span className="font-mono text-[9.5px] text-zinc-700">cleared when you leave Scope Scrub</span>
+              </div>
+            )}
             {query.trim().length >= 2 && !pageText && (
               <div className="flex flex-wrap items-center gap-3 border-t border-zinc-900 px-3 py-2 text-[11px] text-zinc-400">
                 The document&apos;s text isn&apos;t held after a reload. Attach <span className="font-mono text-zinc-200">{current.fileName}</span> again to search it.

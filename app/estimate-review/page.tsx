@@ -542,8 +542,10 @@ export default function EstimateReviewPage() {
       setFinishes(elevation.finishes ?? []);
       setJumps(quantityEngine.jumps ?? 0);
 
+      /* A piece of a level - the far side of a breezeway, the other half of a
+         split plan - is part of that level, not a level of its own. */
       const tracedLevels = (elevation.overlayGeometry?.fullOverlayRows ?? []).filter(
-        (row) => row.points.length >= 3
+        (row) => row.points.length >= 3 && row.portionOf == null
       ).length;
       setBuildingLevels(
         tracedLevels > 0 ? tracedLevels : Math.max(1, Math.round((elevation.wallHeight ?? 0) / 12))
@@ -682,7 +684,7 @@ export default function EstimateReviewPage() {
     setFinishes(tier.finishes ?? []);
     setJumps(qe?.jumps ?? 0);
     const traced = (tier.overlayGeometry?.fullOverlayRows ?? []).filter(
-      (row) => row.points.length >= 3,
+      (row) => row.points.length >= 3 && row.portionOf == null,
     ).length;
     setBuildingLevels(traced > 0 ? traced : Math.max(1, Math.round((tier.wallHeight ?? 0) / 12)));
     const geometry = tier.overlayGeometry;

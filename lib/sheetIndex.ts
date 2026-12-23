@@ -613,13 +613,47 @@ function readSheetTitle(rows: Placed[], width: number, height: number):
   return { kind: "reject", title: titles[0].text, why: "not a floor plan or an exterior elevation" };
 }
 
+/**
+ * The text as it sits on the sheet the way the sheet is read.
+ *
+ * Text positions come in the page's own stored space. Half the sheets in a
+ * typical set are stored on their side and turned for display, so their
+ * title block - along the bottom or down the right when read - sits along
+ * some other edge in the stored positions. Each position is turned the way
+ * the page is turned, so "the bottom strip" means the bottom of the sheet.
+ *
+ * `declared` is the turn the PDF asks for, and the size given is already the
+ * turned size. `correction` is the turn the text itself says is needed when
+ * the PDF asks for none.
+ */
+function upright(rows: Placed[], width: number, height: number, declared: number, correction: number):
+  { rows: Placed[]; width: number; height: number } {
+  const turn = (((declared || correction) % 360) + 360) % 360;
+  if (turn === 0 || !(width > 0) || !(height > 0)) return { rows, width, height };
+  const quarter = turn === 90 || turn === 270;
+  /* The stored size, and the size once turned. */
+  const w = declared && quarter ? height : width;
+  const h = declared && quarter ? width : height;
+  const outW = quarter ? h : w;
+  const outH = quarter ? w : h;
+  const moved = rows.map((r) => {
+    if (turn === 90) return { ...r, x: r.y, y: w - r.x };
+    if (turn === 180) return { ...r, x: w - r.x, y: h - r.y };
+    return { ...r, x: h - r.y, y: r.x };
+  });
+  return { rows: moved, width: outW, height: outH };
+}
+
 /* Set when the sheet's own title decided the reading. */
 let titleDecided = false;
 
 /**
- * Only a sheet's own title is trusted enough to file it without asking.
+ * Only a sheet whose own title was read is listed.
+ *
  * Every other reading - words near the sheet number, the series the number
- * falls in - is a guess, and a guess is offered, never taken.
+ * falls in - is a guess, and a guess filled the index with sheets named for
+ * the fine print on their border. A sheet that cannot be verified from its
+ * title is left out: not taken, not offered, not listed.
  */
 export function classifySheet(
   pageNumber: number,
@@ -628,7 +662,11 @@ export function classifySheet(
 ): SheetGuess {
   titleDecided = false;
   const guess = readSheet(pageNumber, items, page);
-  return titleDecided || guess.confidence === "low" ? guess : { ...guess, confidence: "low" };
+  if (titleDecided || guess.tag === "Unknown") return guess;
+  return {
+    ...guess, tag: "Unknown", confidence: "low", scaleLabel: "", pageUnitsPerFootHint: null, face: "",
+    title: "", reason: "title not read",
+  };
 }
 
 function readSheet(
@@ -697,7 +735,8 @@ function readSheet(
   if (sheetNumber && OTHER_TRADE_SHEET.test(sheetNumber) && !/^A/i.test(sheetNumber)) {
     return { ...blank, sheetNumber, reason: "another trade's sheet" };
   }
-  const own = rotation === 0 ? readSheetTitle(rows, width, height) : null;
+  const up = upright(rows, width, height, page?.rotation ?? 0, rotation);
+  const own = readSheetTitle(up.rows, up.width, up.height);
   if (own) {
     if (own.kind === "reject") {
       return { ...blank, sheetNumber, title: tidyTitle(own.title), reason: own.why };
@@ -989,8 +1028,18 @@ export function dominantTextRotation(rows: SheetTextItem[]): number {
  */
 export function usefulSheets(guesses: SheetGuess[]): SheetGuess[] {
   const order: SheetTag[] = ["Floor Plan", "Roof Plan", "Elevation View", "Section View"];
+  /* A sheet whose number could not be read, sitting between two sheets of
+     another trade, is that trade's sheet: the plumber's "Building B floor
+     plan" is titled exactly like the architect's. */
+  const numbered = guesses.filter((g) => g.sheetNumber).sort((x, y) => x.pageNumber - y.pageNumber);
+  const insideAnotherTrade = (g: SheetGuess) => {
+    if (g.sheetNumber) return false;
+    const before = [...numbered].reverse().find((n) => n.pageNumber < g.pageNumber);
+    const after = numbered.find((n) => n.pageNumber > g.pageNumber);
+    return Boolean(before && after && OTHER_TRADE_SHEET.test(before.sheetNumber) && OTHER_TRADE_SHEET.test(after.sheetNumber));
+  };
   return guesses
-    .filter((g) => g.tag !== "Unknown")
+    .filter((g) => g.tag !== "Unknown" && !insideAnotherTrade(g))
     .sort(
       (a, b) =>
         order.indexOf(a.tag) - order.indexOf(b.tag) || a.pageNumber - b.pageNumber,
