@@ -430,6 +430,27 @@ export default function TakeoffWorkspaceAdvancedPage() {
    * `part` is the portion's index, or -1 for the outline being worked.
    * `linking` is the second half of the question: which letter it meets.
    */
+  /**
+   * Levels taken off the sheet.
+   *
+   * A level is traced over the top of the ones already there, and with three
+   * or four of them on one sheet - or the other half of a split plan floated
+   * in beside - the outline in hand is hard to pick out. Each level's tile
+   * has its own Hide: that level's outline, its pieces, the pieces floated in
+   * on a match line and its reference point come off the sheet, and Show puts
+   * them back. Any mix of levels can be hidden. It changes what is seen and
+   * nothing else - footage, levels and what is saved are untouched - and it
+   * is not saved, so the page always opens with every level showing.
+   */
+  const [hiddenLevels, setHiddenLevels] = useState<string[]>([]);
+  const levelHidden = (id: string) => hiddenLevels.includes(id);
+  /* A level that is being traced is on the sheet: starting one shows it. */
+  const tracingIds = floorLevels.filter(l => l.traceMode).map(l => l.id).join("|");
+  useEffect(() => {
+    if (!tracingIds) return;
+    const tracing = tracingIds.split("|");
+    setHiddenLevels(prev => (prev.some(id => tracing.includes(id)) ? prev.filter(id => !tracing.includes(id)) : prev));
+  }, [tracingIds]);
   const [matchAsk, setMatchAsk] = useState<{ levelId: string; part: number; edge: number; at: Pt; linking: boolean; strokeId?: string } | null>(null);
   /** Sheets whose own text says Match or Matchline. */
   const [matchPages, setMatchPages] = useState<Set<number>>(new Set());
@@ -1032,6 +1053,37 @@ export default function TakeoffWorkspaceAdvancedPage() {
     catch {} finally { setRenderingPage(false); }
   }
 
+  /*
+   * Enter closes the outline.
+   *
+   * With a trace under way and three points down, Enter does what the Close
+   * button does. It is taken before the browser gets it: the Start button
+   * usually still has the keyboard after it was clicked, and Enter on it
+   * would start the trace over and throw the points away. Typing in a box
+   * is left alone.
+   */
+  const enterCloses = useRef<() => boolean>(() => false);
+  enterCloses.current = () => {
+    const level = floorLevels.find(l => l.id === activeLevel && l.traceMode && !l.traceClosed)
+      ?? floorLevels.find(l => l.traceMode && !l.traceClosed);
+    if (!level || activeTab !== "floor") return false;
+    if (level.tracePoints.length >= 3) {
+      const lf = feetOfLevel({ ...level, traceClosed: true });
+      setFloorLevels(prev => prev.map(l => l.id === level.id ? { ...l, traceClosed: true, traceMode: false, linealFeet: lf } : l));
+    }
+    return true;
+  };
+  useEffect(() => {
+    function onEnter(e: KeyboardEvent) {
+      if (e.key !== "Enter") return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (enterCloses.current()) { e.preventDefault(); e.stopPropagation(); }
+    }
+    window.addEventListener("keydown", onEnter, true);
+    return () => window.removeEventListener("keydown", onEnter, true);
+  }, []);
+
   // Arrow-key page navigation - left / right step through plan pages, same as
   // the toolbar's chevron buttons. Ignored while typing in an input/textarea
   // so it doesn't hijack normal text editing (e.g. the measurement input,
@@ -1502,12 +1554,15 @@ export default function TakeoffWorkspaceAdvancedPage() {
       }
     };
 
+    /* Nothing snaps to a level that has been hidden: a point jumping to a
+       corner that is not on the sheet reads as the page misbehaving. */
+    const seen = (lvl: FloorLevel) => !levelHidden(lvl.id);
     floorLevels.forEach((lvl) => {
-      if (lvl.id === excludeLevelId) return;
+      if (lvl.id === excludeLevelId || !seen(lvl)) return;
       if (lvl.refPoint) consider(lvl.refPoint, "ref");
     });
-    floorLevels.forEach((lvl) => { if (drawnInPlace(lvl, lvl.tracePage)) lvl.tracePoints.forEach((p) => consider(p, "corner")); });
-    floorLevels.forEach((lvl) => lvl.portions.forEach((part, k) => { if (drawnInPlace(lvl, lvl.portionPages?.[k])) part.forEach((p) => consider(p, "corner")); }));
+    floorLevels.forEach((lvl) => { if (seen(lvl) && drawnInPlace(lvl, lvl.tracePage)) lvl.tracePoints.forEach((p) => consider(p, "corner")); });
+    floorLevels.forEach((lvl) => lvl.portions.forEach((part, k) => { if (seen(lvl) && drawnInPlace(lvl, lvl.portionPages?.[k])) part.forEach((p) => consider(p, "corner")); }));
 
     return best ? { pt: best.pt, kind: best.kind } : { pt, kind: null };
   }
@@ -1811,6 +1866,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     };
     const ordered = [...floorLevels].sort((a, b) => (a.id === activeLevel ? -1 : 0) - (b.id === activeLevel ? -1 : 0));
     for (const l of ordered) {
+      if (levelHidden(l.id)) continue;
       const outlines: { part: number; pts: Pt[]; page: number | undefined }[] = [
         ...l.portions.map((pts, k) => ({ part: k, pts, page: l.portionPages?.[k] })),
         ...(l.traceClosed && l.tracePoints.length >= 3 ? [{ part: -1, pts: l.tracePoints, page: l.tracePage }] : []),
@@ -4104,6 +4160,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                     /* A piece of a split level traced on another sheet is not
                        drawn here as the outline in hand; it floats on its
                        match line with the other pieces, below. */
+                    if (levelHidden(whole.id)) return null;
                     const lvl: FloorLevel = drawnInPlace(whole, whole.tracePage) ? whole : { ...whole, tracePoints: [], traceClosed: false };
                     const extras = levelExtras(whole, mk);
                     if(lvl.tracePoints.length<1) return extras ? <g key={whole.id}>{extras}</g> : null;
@@ -4148,6 +4205,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                       crosshair so they're never confused with trace points. */}
                   {activeTab==="floor"&&floorLevels.map(lvl=>{
                     if(!lvl.refPoint) return null;
+                    if(levelHidden(lvl.id)) return null;
                     if(lvl.refPage && !drawnInPlace(lvl, lvl.refPage)) return null;
                     const mk=1/viewerZoom;
                     const {x,y}=lvl.refPoint;
@@ -4833,6 +4891,15 @@ export default function TakeoffWorkspaceAdvancedPage() {
                         <input value={level.levelName} onClick={e=>e.stopPropagation()}
                           onChange={e=>setFloorLevels(prev=>prev.map((l,j)=>j===i?{...l,levelName:e.target.value}:l))}
                           className="flex-1 min-w-0 bg-transparent text-[10px] font-bold text-zinc-200 outline-none border-b border-zinc-700 pb-0.5"/>
+                        {(level.tracePoints.length>0||level.portions.length>0)&&(
+                          <button
+                            onClick={e=>{e.stopPropagation();setMatchAsk(null);setHiddenLevels(prev=>prev.includes(level.id)?prev.filter(id=>id!==level.id):[...prev,level.id]);}}
+                            title={levelHidden(level.id) ? "Put this level's outline back on the sheet" : "Take this level's outline off the sheet"}
+                            className={`flex-shrink-0 rounded border px-1.5 py-0.5 text-[8.5px] font-bold uppercase tracking-[0.12em] transition ${levelHidden(level.id)?"border-orange-500/60 bg-orange-500/15 text-orange-300":"border-zinc-700 text-zinc-500 hover:border-zinc-500 hover:text-white"}`}
+                          >
+                            {levelHidden(level.id) ? "Show" : "Hide"}
+                          </button>
+                        )}
                         {!level.isKeyFloor&&<button onClick={e=>{e.stopPropagation();setFloorLevels(prev=>prev.filter((_,j)=>j!==i));}} className="text-[9px] text-zinc-700 hover:text-red-400">&times;</button>}
                       </div>
 
