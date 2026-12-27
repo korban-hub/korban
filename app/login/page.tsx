@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 
 type Mode = "signIn" | "reset";
@@ -74,6 +74,7 @@ export default function LoginPage() {
   return (
     <main style={{ position: "relative", minHeight: "100vh", width: "100%", background: "#060606", color: "#fff", fontFamily: MONO, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "24px 24px 58px" }}>
       <Logo />
+      <Tribute />
 
       <form onSubmit={handleSubmit} style={{ width: "100%", maxWidth: 440, marginTop: 30, border: "1px solid #27272a", background: "#0b0b0c" }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 16px", borderBottom: "1px solid #27272a", fontSize: 10, letterSpacing: ".2em", textTransform: "uppercase", color: "#71717a" }}>
@@ -123,6 +124,59 @@ export default function LoginPage() {
         &ldquo;I need Korban to figure this out&rdquo;
       </div>
     </main>
+  );
+}
+
+/**
+ * The line in the corner.
+ *
+ * A quote, and under it the name of the man who said it - which arrives as
+ * the same letters out of order and settles, one letter at a time from the
+ * left, into the name. It holds, falls back out of order and settles again,
+ * for as long as the page is open. Faint on purpose: it is there for whoever
+ * looks, and never competes with the sign-in box.
+ */
+const TRIBUTE_QUOTE = "\u201cJust scaffold the d*#n thing\u201d";
+const TRIBUTE_NAME = "D.MENCONI";
+/* What the name reads as before anything has moved - the same on every load. */
+const TRIBUTE_MIXED = "NOMEI.DNC";
+
+function Tribute() {
+  const [shown, setShown] = useState(TRIBUTE_MIXED);
+  useEffect(() => {
+    /* Someone who has asked their computer for less motion gets the name, still. */
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) { setShown(TRIBUTE_NAME); return; }
+    const letters = TRIBUTE_NAME.split("");
+    /* The letters not yet settled are the name's own, in a new order each step. */
+    const mixed = (settled: number) => {
+      const loose = letters.slice(settled);
+      for (let i = loose.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [loose[i], loose[j]] = [loose[j], loose[i]];
+      }
+      return letters.slice(0, settled).join("") + loose.join("");
+    };
+    const STEP_MS = 70;          // how fast the loose letters change
+    const PER_LETTER = 5;        // steps before the next letter settles
+    const HOLD_STEPS = 80;       // the name stands for about five and a half seconds
+    const LOOSE_STEPS = 14;      // out of order for about a second before settling again
+    let step = 0;
+    const timer = window.setInterval(() => {
+      step += 1;
+      const settling = LOOSE_STEPS + letters.length * PER_LETTER;
+      if (step <= LOOSE_STEPS) setShown(mixed(0));
+      else if (step <= settling) setShown(mixed(Math.floor((step - LOOSE_STEPS) / PER_LETTER)));
+      else if (step <= settling + HOLD_STEPS) setShown(TRIBUTE_NAME);
+      else step = 0;
+    }, STEP_MS);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <div aria-label={`${TRIBUTE_QUOTE} - ${TRIBUTE_NAME}`}
+      style={{ position: "fixed", left: 24, bottom: 52, fontFamily: MONO, fontSize: 10, lineHeight: 1.8, letterSpacing: ".08em", color: "#3f3f46", pointerEvents: "none", userSelect: "none" }}>
+      <div aria-hidden="true">{TRIBUTE_QUOTE}</div>
+      <div aria-hidden="true" style={{ color: ORANGE }}>-{shown}</div>
+    </div>
   );
 }
 
