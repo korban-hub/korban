@@ -34,7 +34,7 @@ const menuLinks: KorbanMenuLink[] = [
   { href: "/takeoff-workspace-advanced", label: "Takeoff Workspace" },
   { href: "/set-scaffold-v2", label: "Set Scaffold" },
   { href: "/estimate-review", label: "Estimate Review" },
-  { href: "/margin-review", label: "Margin Review" },
+  { href: "/margin-review", label: "Job Report" },
   { href: "/projects", label: "Projects" },
   { href: "/backend", label: "Backend" },
 ];
@@ -587,6 +587,17 @@ export default function DashboardPage() {
                 Contacts
               </a>
             </div>
+            {/* Design Space: a drafting table with no job behind it. Up with the
+                page's own buttons, between Messages and + New project. An
+                orange outline on the dark header - Korban's second-button
+                style - so the solid orange stays the one for starting a job. */}
+            <a
+              href="/design-space"
+              title="Design Space - for drafting and drawing"
+              className="rounded-xl border border-orange-500/40 bg-orange-500/10 px-4 py-2 text-xs font-bold text-orange-300 transition hover:border-orange-500/70 hover:bg-orange-500/20"
+            >
+              + Design
+            </a>
             <KorbanButton variant="primary" onClick={startProject}>
               + New project
             </KorbanButton>
@@ -634,17 +645,6 @@ export default function DashboardPage() {
         />
 
         <div className="relative space-y-3">
-          {/* Design Space: a drafting table with no job behind it, so it sits on the page apart from the job's own buttons. */}
-          <div className="flex justify-end">
-            <a
-              href="/design-space"
-              className="rounded-lg border border-zinc-400 bg-zinc-300 px-3.5 py-1.5 text-left transition hover:bg-zinc-200"
-            >
-              <span className="block text-[12px] font-bold leading-tight text-zinc-900">Design Space</span>
-              <span className="block font-mono text-[9px] leading-tight text-zinc-600">for drafting / drawing</span>
-            </a>
-          </div>
-
           {/* ---- What needs attention today -------------------------------- */}
           {alerts.length > 0 && (
             <section className="relative overflow-hidden rounded-lg border border-orange-500/40 bg-orange-500/[0.07] p-3">

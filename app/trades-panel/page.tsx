@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { signOutOfKorban } from "@/lib/cloudSync";
 
@@ -9,6 +10,8 @@ type Trade = {
   detail: string;
   href: string | null;
   live: boolean;
+  /** The saying this trade is built on, and who said it. Shown in the corner while the trade is highlighted. */
+  honor?: { quote: string; name: string };
 };
 
 /**
@@ -19,7 +22,8 @@ type Trade = {
  */
 const TRADES: Trade[] = [
   { id: "concrete",  name: "Concrete & Pavement", detail: "Foundations, flatwork, site paving", href: null, live: false },
-  { id: "scaffold",  name: "Scaffold",            detail: "Access, shoring towers, load lists",  href: "/dashboard", live: true },
+  { id: "scaffold",  name: "Scaffold",            detail: "Access, shoring towers, load lists",  href: "/dashboard", live: true,
+    honor: { quote: "Just scaffold the d*#n thing", name: "D.MENCONI" } },
   { id: "roofing",   name: "Roofing",             detail: "Membrane, edge metal, penetrations",  href: null, live: false },
   { id: "exterior",  name: "Exterior Finishes",   detail: "Plaster, paint, siding",              href: null, live: false },
   { id: "masonry",   name: "Masonry",             detail: "Block, brick, stone veneer",          href: null, live: false },
@@ -29,8 +33,67 @@ const TRADES: Trade[] = [
   { id: "drywall",   name: "Drywall",             detail: "Hang, finish, texture",               href: null, live: false },
 ];
 
+/**
+ * The line in the corner.
+ *
+ * Every trade in Korban is built on what somebody who does that work knew.
+ * While a trade is highlighted its saying stands in the bottom left corner,
+ * and under it the name of whoever said it - which arrives as the same
+ * letters out of order and settles, one letter at a time from the left, into
+ * the name. It holds, falls back out of order and settles again for as long
+ * as that trade stays highlighted. A trade with no saying yet shows nothing.
+ */
+function TradeHonor({ quote, name }: { quote: string; name: string }) {
+  /* What the name reads as before anything has moved - the same on every load. */
+  const [shown, setShown] = useState(() => name.split("").reverse().join(""));
+  useEffect(() => {
+    /* Someone who has asked their computer for less motion gets the name, still. */
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) { setShown(name); return; }
+    const letters = name.split("");
+    /* The letters not yet settled are the name's own, in a new order each step. */
+    const mixed = (settled: number) => {
+      const loose = letters.slice(settled);
+      for (let i = loose.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [loose[i], loose[j]] = [loose[j], loose[i]];
+      }
+      return letters.slice(0, settled).join("") + loose.join("");
+    };
+    const STEP_MS = 70;          // how fast the loose letters change
+    const PER_LETTER = 5;        // steps before the next letter settles
+    const HOLD_STEPS = 80;       // the name stands for about five and a half seconds
+    const LOOSE_STEPS = 14;      // out of order for about a second before settling again
+    let step = 0;
+    const timer = window.setInterval(() => {
+      step += 1;
+      const settling = LOOSE_STEPS + letters.length * PER_LETTER;
+      if (step <= LOOSE_STEPS) setShown(mixed(0));
+      else if (step <= settling) setShown(mixed(Math.floor((step - LOOSE_STEPS) / PER_LETTER)));
+      else if (step <= settling + HOLD_STEPS) setShown(name);
+      else step = 0;
+    }, STEP_MS);
+    return () => window.clearInterval(timer);
+  }, [name]);
+  return (
+    <div aria-label={`\u201c${quote}\u201d - ${name}`}
+      style={{ position: "fixed", left: 24, bottom: 20, zIndex: 5, fontFamily: "ui-monospace, monospace", fontSize: 10, lineHeight: 1.8, letterSpacing: ".08em", color: "#52525b", pointerEvents: "none", userSelect: "none" }}>
+      <div aria-hidden="true">{"\u201c"}{quote}{"\u201d"}</div>
+      <div aria-hidden="true" style={{ color: "#F97316" }}>-{shown}</div>
+    </div>
+  );
+}
+
 export default function TradesPanelPage() {
   const router = useRouter();
+  /*
+   * The highlighted trade.
+   *
+   * The one the mouse or the keyboard is on; with neither on a trade, the
+   * one the page defaults to - the first that is live. Its saying is what
+   * shows in the corner.
+   */
+  const [pointed, setPointed] = useState<string | null>(null);
+  const highlighted = TRADES.find((t) => t.id === pointed) ?? TRADES.find((t) => t.live) ?? null;
 
   return (
     <main className="relative min-h-screen overflow-hidden bg-[#070604] text-white">
@@ -105,7 +168,11 @@ export default function TradesPanelPage() {
             {TRADES.map((trade) => {
               const Row = trade.live ? "button" : "div";
               return (
-                <li key={trade.id} className="relative pl-9">
+                <li key={trade.id} className="relative pl-9"
+                  onMouseEnter={() => setPointed(trade.id)}
+                  onMouseLeave={() => setPointed((id) => (id === trade.id ? null : id))}
+                  onFocus={() => setPointed(trade.id)}
+                  onBlur={() => setPointed((id) => (id === trade.id ? null : id))}>
                   <span aria-hidden
                     className={`absolute left-0 top-[19px] h-[15px] w-[15px] rounded-full border-2 ${
                       trade.live
@@ -156,6 +223,7 @@ export default function TradesPanelPage() {
           Trades follow the build sequence, outside in.
         </p>
       </div>
+      {highlighted?.honor && <TradeHonor key={highlighted.id} quote={highlighted.honor.quote} name={highlighted.honor.name} />}
     </main>
   );
 }

@@ -45,7 +45,7 @@ import { BidRoundHistory, BidRoundPicker, BidRoundRevise } from "@/components/bi
 const menuLinks: KorbanMenuLink[] = [
   { href: "/dashboard", label: "Bid Room" },
   { href: "/takeoff-workspace-advanced", label: "Takeoff Workspace" },
-  { href: "/margin-review", label: "Margin Review" },
+  { href: "/margin-review", label: "Job Report" },
   { href: "/set-scaffold-v2", label: "Set Scaffold" },
   { href: "/korban-review", label: "Overview" },
   { href: "/estimate-review", label: "Estimate" },
@@ -339,26 +339,16 @@ export default function ProjectPlanDeskPage() {
         actionsClassName="gap-2.5"
         actions={
           <>
-            <div className="rounded-lg border border-zinc-800 bg-korban-raised px-3.5 py-1.5 text-right">
-              <p className="font-mono text-[9px] uppercase tracking-[0.16em] text-zinc-600">Bid level</p>
-              {/* Blank until real takeoff work backs it up. Naming a tier
-                  before anything is measured claims a depth the job has not
-                  reached. */}
-              {levelChosen ? (
-                <>
-                  {/* The tier first, on its own. What it is for reads under it. */}
-                  <p className="font-mono text-[12px] font-bold leading-tight text-zinc-200">
-                    {LEVEL_LABEL[depth]}
-                  </p>
-                  <p className="font-mono text-[9px] leading-tight text-amber-200/70">
-                    {LEVEL_SERVES[depth].serves}: {LEVEL_SERVES[depth].detail}
-                  </p>
-                </>
-              ) : (
-                <p className="font-mono text-[12px] font-bold leading-tight text-zinc-700">
-                  Not set
-                </p>
-              )}
+            {/* One line: the label, then the tier - or "Not Set" until real
+                takeoff work backs one up. What the tier is for reads on hover. */}
+            <div
+              className="whitespace-nowrap rounded-xl border border-zinc-800 bg-korban-raised px-4 py-2 font-mono text-xs"
+              title={levelChosen ? `${LEVEL_SERVES[depth].serves}: ${LEVEL_SERVES[depth].detail}` : "Set once takeoff work has been done"}
+            >
+              <span className="uppercase tracking-[0.14em] text-zinc-500">Bid level : </span>
+              <span className={`font-bold ${levelChosen ? "text-zinc-200" : "text-zinc-600"}`}>
+                {levelChosen ? LEVEL_LABEL[depth] : "Not Set"}
+              </span>
             </div>
             {/*
               * Start a job from the page a job starts on.
@@ -379,9 +369,6 @@ export default function ProjectPlanDeskPage() {
               }}
             >
               + New project
-            </KorbanButton>
-            <KorbanButton variant="ghost" onClick={() => router.push("/margin-review")}>
-              Margins
             </KorbanButton>
             <KorbanButton
               variant="primary"
@@ -404,16 +391,6 @@ export default function ProjectPlanDeskPage() {
           }}
         />
 
-        {/* Design Space: a drafting table with no job behind it, so it sits on the page apart from the job's own buttons. */}
-        <div className="relative mb-3 flex justify-end">
-          <a
-            href="/design-space"
-            className="rounded-lg border border-zinc-400 bg-zinc-300 px-3.5 py-1.5 text-left transition hover:bg-zinc-200"
-          >
-            <span className="block text-[12px] font-bold leading-tight text-zinc-900">Design Space</span>
-            <span className="block font-mono text-[9px] leading-tight text-zinc-600">for drafting / drawing</span>
-          </a>
-        </div>
         <div className="relative grid items-start gap-3 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)]">
           {/* ---- Who this job is for ------------------------------------ */}
           <Panel

@@ -459,7 +459,7 @@ export default function BackendPage() {
         </BackendTile>
 
         {/* 6. Pricing */}
-        <BackendTile title="Pricing & Margin" subtitle="Feeds the final bid and Margin Review" onSave={() => { saveBackendSection("pricing", pricing); flashSaved("Pricing"); }}>
+        <BackendTile title="Pricing & Margin" subtitle="Feeds the final bid and the Job Report" onSave={() => { saveBackendSection("pricing", pricing); flashSaved("Pricing"); }}>
           <FieldRow label="Rental Period Type">
             <SegmentedControl value={pricing.rentalPeriodType} options={["30 Days", "60 Days", "90 Days", "120 Days", "Custom"]} onChange={(v) => setPricing({ ...pricing, rentalPeriodType: v as PricingDefaults["rentalPeriodType"] })} />
           </FieldRow>

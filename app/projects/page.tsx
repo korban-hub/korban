@@ -34,7 +34,7 @@ const menuLinks: KorbanMenuLink[] = [
   { href: "/dashboard", label: "Bid Room" },
   { href: "/project-plan-desk", label: "Project Plan Desk" },
   { href: "/inventory", label: "Company Inventory" },
-  { href: "/margin-review", label: "Margin Review" },
+  { href: "/margin-review", label: "Job Report" },
   { href: "/contacts", label: "Contacts" },
   { href: "/backend", label: "Backend" },
 ];
@@ -425,16 +425,18 @@ function JobTile({
         </select>
       </div>
 
-      {/* Margins are checked against a specific job far more often than in
-          general, so the way in is on the job itself. */}
+      {/* The Job Report - what the job was bid at against what it is costing -
+          belongs to one job, so the way in is on the job itself: along the
+          bottom of its tile, always there, not something to find by hovering. */}
+      <button
+        onClick={onMargins}
+        title="Open the Job Report for this job"
+        className="mt-2 w-full rounded-lg border border-zinc-800 bg-black px-2 py-1.5 font-mono text-[10px] font-medium uppercase tracking-[0.12em] text-zinc-400 transition hover:border-orange-500/40 hover:text-orange-300"
+      >
+        Job Report
+      </button>
+
       <div className="absolute right-2 top-2 hidden items-center gap-1.5 group-hover:flex">
-        <button
-          onClick={onMargins}
-          title="Open Margin Review for this job"
-          className="rounded border border-zinc-800 bg-black px-1.5 py-0.5 font-mono text-[9px] text-zinc-500 transition hover:border-orange-500/40 hover:text-orange-300"
-        >
-          margins
-        </button>
         {/*
           * Readable. This was a dim x at the end of the row - discreet enough
           * that the only way to delete a job looked like it did not exist.
