@@ -20,8 +20,8 @@
 import { useEffect, useRef, useState } from "react";
 
 export type KorbanGuidanceFlag = {
-  /** warn is something to act on. note is something to know. */
-  tone: "warn" | "note";
+  /** warn is something to act on. note is something to know. alert cannot wait. */
+  tone: "warn" | "note" | "alert";
   text: string;
 };
 
@@ -324,7 +324,7 @@ export function KorbanGuidance({
             <p
               key={`${flag.text.slice(0, 24)}-${index}`}
               className={`text-[12px] leading-relaxed ${
-                flag.tone === "warn" ? "text-amber-200/90" : "text-zinc-300"
+                flag.tone === "alert" ? "text-red-300" : flag.tone === "warn" ? "text-amber-200/90" : "text-zinc-300"
               }`}
             >
               {flag.text}

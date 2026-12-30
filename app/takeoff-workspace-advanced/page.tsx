@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { KorbanGuidance, KorbanHeader, type KorbanGuidanceFlag, type KorbanGuidanceStep, type KorbanMenuLink } from "@/components/korban";
+import { KorbanHeader, KorbanTriangle, type KorbanGuidanceFlag, type KorbanGuidanceStep, type KorbanMenuLink, type KorbanTrianglePrompt } from "@/components/korban";
 import {
   switchElevationTier,
   calculateQuantityEngine,
@@ -105,7 +105,26 @@ type ElevGripArea = {
    */
   fromLevelId: string | null;
   toLevelId: string | null;
+  /** The height was typed, not gripped off the sheet. */
+  manual?: boolean;
 };
+
+/**
+ * An area that has been measured.
+ *
+ * It used to mean "has a box drawn on the sheet", which left out a height
+ * typed by hand - and left out every area on a job that had been reopened,
+ * because the box is never saved, only what it measured. Storing again after
+ * a reload dropped them. The height is the measurement; the box is how one
+ * way of taking it looks while it is being taken.
+ */
+const areaMeasured = (a: ElevGripArea) => a.heightFt > 0;
+
+/** Feet and inches, to the nearest inch: 32.5 reads 32'-6". Nothing on an elevation is shown as a decimal. */
+function feetInches(ft: number): string {
+  const inches = Math.round(ft * 12);
+  return `${Math.floor(inches / 12)}'-${inches % 12}"`;
+}
 
 type ElevationData = {
   direction: string;
@@ -406,7 +425,11 @@ export default function TakeoffWorkspaceAdvancedPage() {
   const [heightForAll,   setHeightForAll]   = useState("");
   /** Advice you cannot close is nagging. Both panels dismiss independently. */
   const [walkthroughHidden, setWalkthroughHidden] = useState(false);
-  const [readsItHidden,     setReadsItHidden]     = useState(false);
+  /* Cleared prompts are remembered per job, so a new job starts with both triangles fresh. */
+  const [refMore, setRefMore] = useState(false);
+  const [triangleName, setTriangleName] = useState<string | null>(null);
+  const [promptScope, setPromptScope] = useState("job");
+  useEffect(() => { try { setPromptScope(getActiveProject()?.projectId || "job"); } catch { /* no job yet */ } }, []);
   const [extractedPages, setExtractedPages] = useState<ExtractedPage[]>([]);
   /** What the set says its own sheets are, read out of the title blocks. */
   const [sheetGuesses, setSheetGuesses] = useState<SheetGuess[]>([]);
@@ -414,6 +437,21 @@ export default function TakeoffWorkspaceAdvancedPage() {
   const [sheetIndexOpen, setSheetIndexOpen] = useState(false);
   const [activeExtracted,setActiveExtracted]= useState<ExtractedPage|null>(null);
 
+  /**
+   * One scale per sub section.
+   *
+   * Floor plans, elevations and section views are each drawn to a scale, and
+   * a set almost always holds that scale across every sheet of the kind. It
+   * used to be asked for again on every sheet turned to. The first scale
+   * locked in a sub section is now that sub section's: every sheet in it
+   * measures by it, and nothing is asked again until the sub section changes.
+   *
+   * A sheet can still carry its own (pageScales) - for the odd one printed at
+   * a different scale. Korban Thinks raises that in red when it sees it.
+   */
+  const [sectionScales, setSectionScales] = useState<Record<ActiveTab, (SavedScale & { page: number }) | null>>({
+    floor: null, elevation: null, section: null,
+  });
   const [tabScales, setTabScales] = useState<Record<ActiveTab,ScaleState>>({
     floor:{ ...DEFAULT_SCALE }, elevation:{ ...DEFAULT_SCALE }, section:{ ...DEFAULT_SCALE },
   });
@@ -522,6 +560,20 @@ export default function TakeoffWorkspaceAdvancedPage() {
    * the other two stay folded away until a face actually steps.
    */
   const [showExtraAreas, setShowExtraAreas] = useState(false);
+  /*
+   * Elevations, Korban Bid.
+   *
+   * Most faces are one height, so that is what a face asks for: a height,
+   * typed or gripped. A face at more than one height switches to areas.
+   * Keyed by zone and face, so a courtyard's north is not the building's.
+   */
+  const [multiHeights, setMultiHeights] = useState<Record<string, boolean>>({});
+  const [elevDrafts, setElevDrafts] = useState<Record<string, string>>({});
+  const [areasShown, setAreasShown] = useState<Record<string, number>>({});
+  const [rangeOpen, setRangeOpen] = useState<Record<string, boolean>>({});
+  const [dupOpen, setDupOpen] = useState(false);
+  /* Which faces each face has been copied to, so those names stay orange. */
+  const [dupDone, setDupDone] = useState<Record<string, string[]>>({});
   /** The top of the strokes list, to come back to for the second pass. */
   const highlightsTopRef = useRef<HTMLDivElement|null>(null);
   /**
@@ -548,8 +600,6 @@ export default function TakeoffWorkspaceAdvancedPage() {
   const [gripStart,     setGripStart]     = useState<Pt|null>(null);
   const [gripCurrent,   setGripCurrent]   = useState<Pt|null>(null);
   const [elevStored,    setElevStored]    = useState(false);
-  const [dupSouth,      setDupSouth]      = useState(false);
-  const [dupWest,       setDupWest]       = useState(false);
   // Courtyards - interior voids gripped like elevations but stored and
   // totalled separately. activeZone is "building" (shown as
   // "Exterior" in the UI) or a courtyard id.
@@ -768,6 +818,12 @@ export default function TakeoffWorkspaceAdvancedPage() {
           floor:     back(kept.tabs?.floor, prev.floor),
           elevation: back(kept.tabs?.elevation, prev.elevation),
         }));
+        const held = (saved: Partial<ScaleState> | null | undefined) =>
+          saved && (saved.pageUnitsPerFoot ?? 0) > 0
+            ? { pageUnitsPerFoot: saved.pageUnitsPerFoot as number, label: saved.label ?? "", source: saved.source ?? "points" as const,
+                checked: Boolean(saved.checked), page: saved.page ?? 0 }
+            : null;
+        setSectionScales(prev => ({ ...prev, floor: held(kept.tabs?.floor), elevation: held(kept.tabs?.elevation) }));
       } else if (puf && puf > 0) {
         /* Saved before scales were kept per sheet. One that sits exactly on a
            printed scale's raw figure was confirmed off a sheet before the
@@ -778,6 +834,10 @@ export default function TakeoffWorkspaceAdvancedPage() {
           floor:     { ...prev.floor,     locked: true, pageUnitsPerFoot: puf, label: "", stale },
           elevation: { ...prev.elevation, locked: true, pageUnitsPerFoot: puf, label: "", stale },
         }));
+        if (!stale) {
+          const one = { pageUnitsPerFoot: puf, label: "", source: "points" as const, checked: false, page: 0 };
+          setSectionScales(prev => ({ ...prev, floor: one, elevation: one }));
+        }
       }
 
       /*
@@ -1293,6 +1353,9 @@ export default function TakeoffWorkspaceAdvancedPage() {
       setTabScales(prev=>{
         const saved = pageScales[pg.pageNumber];
         if (saved) return { ...prev, [activeTab]: lockedFrom(saved, pg.pageNumber) };
+        /* The sub section already has its scale: this sheet measures by it. */
+        const held = sectionScales[activeTab];
+        if (held) return { ...prev, [activeTab]: lockedFrom(held, pg.pageNumber) };
         const brought = pg.scale?.locked || pg.scale?.fromSheet;
         if (brought) return { ...prev, [activeTab]: { ...pg.scale, page: pg.pageNumber } };
         return prev;
@@ -1323,6 +1386,15 @@ export default function TakeoffWorkspaceAdvancedPage() {
     const locked = lockedFrom(saved, currentPageNo);
     setScale(locked);
     setPageScales(prev=>({ ...prev, [currentPageNo]: saved }));
+    /* The first scale locked in a sub section is the sub section's. Locking
+       again on the sheet it was set on corrects it; locking on any other
+       sheet is that sheet's own, and leaves the rest alone. */
+    setSectionScales(prev=>{
+      const held = prev[activeTab];
+      return !held || held.page === currentPageNo || held.page === 0
+        ? { ...prev, [activeTab]: { ...saved, page: currentPageNo } }
+        : prev;
+    });
     setExtractedPages(prev=>prev.map(pg=>
       pg.pageNumber===currentPageNo ? { ...pg, scale: locked } : pg));
   }
@@ -1330,6 +1402,15 @@ export default function TakeoffWorkspaceAdvancedPage() {
   /** Lets go of the scale on this sheet, so it can be set again. */
   function releaseScale() {
     endScaleCheck();
+    /* A sheet with a scale of its own gives that up and goes back to the sub
+       section's. A sheet measuring by the sub section's lets go of that, for
+       every sheet using it. */
+    const heldHere = sectionScales[activeTab];
+    const ownHere = pageScales[currentPageNo];
+    if (heldHere && (!ownHere || heldHere.page === currentPageNo || heldHere.page === 0
+        || ownHere.pageUnitsPerFoot === heldHere.pageUnitsPerFoot)) {
+      setSectionScales(prev=>({ ...prev, [activeTab]: null }));
+    }
     /* Back to what the sheet itself offers, if it printed a scale. */
     const guess = sheetGuesses.find(g=>g.pageNumber===currentPageNo&&g.pageUnitsPerFootHint);
     const offer: ScaleState = guess?.pageUnitsPerFootHint
@@ -1393,6 +1474,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
   function knownScaleFor(pageNo: number): ScaleState | null {
     const saved = pageScales[pageNo];
     if (saved) return lockedFrom(saved, pageNo);
+    const held = sectionScales[activeTab];
+    if (held) return lockedFrom(held, pageNo);
     const taken = extractedPages.find(pg=>pg.pageNumber===pageNo&&(pg.scale?.locked||pg.scale?.fromSheet));
     if (taken) return { ...taken.scale, page: pageNo };
     const guess = sheetGuesses.find(g=>g.pageNumber===pageNo&&g.pageUnitsPerFootHint);
@@ -1453,7 +1536,13 @@ export default function TakeoffWorkspaceAdvancedPage() {
     const slim = (s: ScaleState) => s.locked && (s.pageUnitsPerFoot ?? 0) > 0
       ? { pageUnitsPerFoot: s.pageUnitsPerFoot, label: s.label, source: s.source, checked: s.checked, page: s.page, stale: s.stale }
       : null;
-    return { pageUnitsPerFoot: primary, v: 2, tabs: { floor: slim(tabScales.floor), elevation: slim(tabScales.elevation) }, pages: pageScales };
+    const kept = (tab: "floor" | "elevation") => {
+      const held = sectionScales[tab];
+      return held
+        ? { pageUnitsPerFoot: held.pageUnitsPerFoot, label: held.label, source: held.source, checked: held.checked, page: held.page }
+        : slim(tabScales[tab]);
+    };
+    return { pageUnitsPerFoot: primary, v: 2, tabs: { floor: kept("floor"), elevation: kept("elevation") }, pages: pageScales };
   }
 
   /**
@@ -1622,7 +1711,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     for (const levelId of levelsBelow) {
       // Find a gripped area whose tagged range covers this level.
       const covering = areas.find(a => {
-        if (!a.fromLevelId || !a.toLevelId || !a.rect) return false;
+        if (!a.fromLevelId || !a.toLevelId || !areaMeasured(a)) return false;
         const f = floorLevels.findIndex(l => l.id === a.fromLevelId);
         const t = floorLevels.findIndex(l => l.id === a.toLevelId);
         const i = floorLevels.findIndex(l => l.id === levelId);
@@ -1671,7 +1760,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
   /** A sheet's scale: its own if it has one locked, otherwise the one in hand. */
   const pufOfPage = (page: number) =>
-    (page ? pageScales[page]?.pageUnitsPerFoot : 0) || tabScales.floor.pageUnitsPerFoot || 0;
+    (page ? pageScales[page]?.pageUnitsPerFoot : 0) || sectionScales.floor?.pageUnitsPerFoot || tabScales.floor.pageUnitsPerFoot || 0;
 
   /** A level's closed outlines as the pieces a match line joins: portions first, then the one being worked. */
   function sectorsOf(l: FloorLevel): MatchSector[] {
@@ -2480,7 +2569,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
       const elev=getActiveElevation();
       // Build elevation heights from grips - each area contributes
       const elevationHeights=src.map(ed=>{
-        const filled=ed.areas.filter(a=>a.rect&&a.heightFt>0);
+        const filled=ed.areas.filter(areaMeasured);
         const avgH=filled.length?filled.reduce((s,a)=>s+a.heightFt,0)/filled.length:0;
         const totalLF=filled.reduce((s,a)=>s+a.lf,0);
         const totalLegs=filled.reduce((s,a)=>s+a.legs,0);
@@ -2507,7 +2596,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
         id: cy.id,
         name: cy.name,
         faces: cy.faces.map(face=>{
-          const filled=face.areas.filter(a=>a.rect&&a.heightFt>0);
+          const filled=face.areas.filter(areaMeasured);
           return {
             face: face.direction,
             totalLF: parseFloat(filled.reduce((s,a)=>s+a.lf,0).toFixed(1)),
@@ -2830,7 +2919,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
     if (!floorLevels.every(l=>l.refPoint)) return "reference-point";
     if (!floorLevels.some(l=>l.tracePoints.length>=3)) return "trace";
-    if (!elevData.some(ed=>ed.areas.some(a=>a.rect&&a.lf>0))) return "grip";
+    if (!elevData.some(ed=>ed.areas.some(areaMeasured))) return "grip";
     if (!overlayStored && !elevStored) return "store";
     if (!sections.some(sec => sec.wallComplete)) return "section";
     return null;
@@ -2852,6 +2941,27 @@ export default function TakeoffWorkspaceAdvancedPage() {
     floorLevels.some(level => level.traceMode) ||
     wallOutlineMode;
 
+  /*
+   * A sheet that prints a different scale than its sub section is set to.
+   *
+   * The sub section's scale holds silently from sheet to sheet - which is
+   * wrong on the one sheet drawn at another scale, and wrong without a sign.
+   * Korban Thinks says so, in red, and the scale bar offers that sheet its own.
+   */
+  const scaleMismatch = (() => {
+    if (!viewerUrl || depthTab === "quick-bid") return null;
+    const held = sectionScales[activeTab];
+    if (!held || pageScales[currentPageNo]) return null;
+    const guess = sheetGuesses.find(g=>g.pageNumber===currentPageNo&&g.pageUnitsPerFootHint);
+    if (!guess?.pageUnitsPerFootHint) return null;
+    const printed = guess.pageUnitsPerFootHint * RENDER_SCALE;
+    if (Math.abs(printed / held.pageUnitsPerFoot - 1) <= SCALE_CHECK_TOLERANCE) return null;
+    return {
+      printed, label: guess.scaleLabel,
+      text: `Sheet prints ${guess.scaleLabel}, not ${held.label ? `the ${held.label}` : "the scale"} set here. Use this sheet's scale if that is right.`,
+    };
+  })();
+
   const korbanReadsIt = (() => {
     /*
      * Full Bid gets an opinion too.
@@ -2862,8 +2972,9 @@ export default function TakeoffWorkspaceAdvancedPage() {
      * at it - which is exactly the sort of thing this box exists to say out
      * loud. Quick Bid has its own flags on its own form.
      */
-    if (depthTab === "quick-bid" || readsItHidden) return null;
     const flags: KorbanGuidanceFlag[] = [];
+    if (depthTab === "quick-bid") return flags;
+    if (scaleMismatch) flags.push({ tone: "alert", text: scaleMismatch.text });
 
     /*
      * A sheet that says Match or Matchline is a piece of a plan, not all of it.
@@ -2936,20 +3047,11 @@ export default function TakeoffWorkspaceAdvancedPage() {
           : "No plans yet. Drop the set in." });
       }
 
-      return (
-        <KorbanGuidance
-          flags={flags}
-          title="Korban thinks..."
-          requireAck
-          accent="amber"
-          className="w-full sm:w-[340px] sm:flex-shrink-0"
-          onDismiss={() => setReadsItHidden(true)}
-        />
-      );
+      return flags;
     }
 
         const traced = floorLevels.filter(l=>l.tracePoints.length>=3);
-        const grippedFaces = elevData.filter(ed=>ed.areas.some(a=>a.rect&&a.lf>0));
+        const grippedFaces = elevData.filter(ed=>ed.areas.some(areaMeasured));
         const sectioned = sections.filter(s=>s.wallComplete);
 
         if (!scale.locked && viewerUrl) {
@@ -2989,17 +3091,83 @@ export default function TakeoffWorkspaceAdvancedPage() {
             : "No plans yet." });
         }
 
-    return (
-      <KorbanGuidance
-        flags={flags}
-        title="Korban thinks..."
-        requireAck
-        accent="amber"
-        className="w-full sm:w-[340px] sm:flex-shrink-0"
-        onDismiss={() => setReadsItHidden(true)}
-      />
-    );
+    return flags;
   })();
+
+  /*
+   * The walkthrough's steps and what Korban has noticed, as one-line prompts.
+   *
+   * Both used to be cards laid across the top of the sheet. They are two
+   * triangles on the bid type row now; this is what each has to say.
+   */
+  const walkSteps: KorbanGuidanceStep[] = (() => {
+    if (depthTab === "quick-bid") return [];
+    const anyTraced = floorLevels.some(l=>l.tracePoints.length>=3);
+    const allRefs   = floorLevels.length>0 && floorLevels.every(l=>l.refPoint);
+    const anyGrip   = elevData.some(ed=>ed.areas.some(areaMeasured));
+    const steps: KorbanGuidanceStep[] = [
+      { id:"upload", title:"Load the plans",
+        body:"Drop the PDF in. I'll sort the sheets into their tabs; anything I'm unsure of waits in Sheet index.",
+        // Restored work counts as done even before the sheet finishes
+        // loading, or the walkthrough tells a full takeoff to start over.
+        done: Boolean(viewerUrl) || floorLevels.some(l => l.stored && l.tracePoints.length >= 3) },
+      { id:"scale", title:"Confirm the scale",
+        body:"If the sheet printed one, Confirm it. Otherwise pick two points you know and type the distance.",
+        why:"A printed scale only holds if the PDF is full size.",
+        done: scale.locked },
+      ...(depthTab === "full-bid" ? [
+        { id:"highlight", title:"Swipe every face",
+          body:"Press Highlight, then press, drag, release along each wall. Add a level if the building steps. Heights come after.",
+          why:"A stroke takes everything inside its length - setbacks, pop-outs, the lot.",
+          done: highlights.some(h => h.lf > 0) },
+        { id:"grip", title:"Now the heights",
+          body:"Back at the top of the list. Open an elevation sheet, pick a highlight, then Measure ground to top of wall - it lands in that highlight's box. Or type it.",
+          why:"No height, no run.",
+          done: highlights.some(h => h.lf > 0) && !highlights.some(h => h.lf > 0 && h.heightFt <= 0) },
+      ] : [
+        /* The anchor first. Picking it after the trace means going back
+           over every level you already drew. */
+        { id:"ref", title:"Pick the reference point",
+          body:"Same fixed feature on every level - a column, a grid intersection. It glows when you are close enough to snap.",
+          why:"It's what stacks the floors, so it comes before they are drawn.",
+          done: allRefs },
+        { id:"trace", title:"Trace the outline",
+          body:"Click corner to corner, then Close. Near-square lines snap straight.",
+          why:"Off a roof plan it draws dashed - that is the overhang.",
+          done: anyTraced },
+        { id:"grip", title:"Grip the elevations",
+          body:"On Elevations, type each face's height, or set the scale there and drag a box over it.",
+          why:"Height sets frames per leg.",
+          done: anyGrip },
+      ]),
+      { id:"store", title:"Store the work",
+        body: depthTab === "full-bid"
+          ? "Nothing to press. Heights save as you type them."
+          : "Store Overlay on the plan, Store Elevations on the elevations.",
+        done: depthTab === "full-bid" ? elevStored : (overlayStored || elevStored) },
+    ];
+
+    /*
+     * Korban Bid does everything Full Bid does and then draws sections
+     * against the wall. Same walkthrough, one step longer - withholding
+     * the pointer from someone who chose the deeper tier made no sense.
+     */
+    if (depthTab === "korban-bid") {
+      steps.push({
+        id: "section",
+        title: "Draw the sections",
+        body: "Start Section View and trace the wall profile where you need one.",
+        why: "Pins the frame to the wall. Difference between 8% and 3%.",
+        done: sections.some(sec => sec.wallComplete),
+      });
+    }
+    return steps;
+  })();
+  const walkStep = walkSteps.find(step => !step.done) ?? null;
+  const walkPrompts: KorbanTrianglePrompt[] = walkStep
+    ? [{ id: `${depthTab}:${walkStep.id}`, text: `${walkStep.title}. ${walkStep.body}`, detail: walkStep.why }]
+    : [];
+  const thinksPrompts: KorbanTrianglePrompt[] = korbanReadsIt.map(flag => ({ id: flag.text, text: flag.text, tone: flag.tone }));
 
   const tabPages=extractedPages
     .filter(p=>tabAccepts(activeTab,p.tag,depthTab as EstimateDepth))
@@ -3164,18 +3332,18 @@ export default function TakeoffWorkspaceAdvancedPage() {
   return (
     <main className="flex h-screen flex-col overflow-hidden bg-[#080604] text-white">
       <style>{`
-        /* A slow breath on whatever the guide is pointing at. Fast enough to
-           find, slow enough not to nag. */
+        /* A strong pulse on whatever the walkthrough is pointing at - plain
+           enough that the prompt need not be opened to see what it means. */
         @keyframes korbanGuideGlow {
-          0%, 100% { box-shadow: 0 0 0 0 rgba(249,115,22,0); border-color: rgba(249,115,22,0.45); }
-          50% { box-shadow: 0 0 0 4px rgba(249,115,22,0.18); border-color: rgba(249,115,22,0.95); }
+          0%, 100% { box-shadow: 0 0 0 1px rgba(249,115,22,0.35), 0 0 0 0 rgba(249,115,22,0); border-color: rgba(249,115,22,0.6); }
+          50% { box-shadow: 0 0 0 3px rgba(249,115,22,0.6), 0 0 24px 7px rgba(249,115,22,0.5); border-color: rgba(249,115,22,1); }
         }
         .korban-guide-glow {
-          animation: korbanGuideGlow 2.6s ease-in-out infinite;
+          animation: korbanGuideGlow 1.3s ease-in-out infinite;
           position: relative;
         }
         @media (prefers-reduced-motion: reduce) {
-          .korban-guide-glow { animation: none; border-color: rgba(249,115,22,0.8); }
+          .korban-guide-glow { animation: none; border-color: rgba(249,115,22,1); box-shadow: 0 0 0 3px rgba(249,115,22,0.55); }
         }
       `}</style>
       <KorbanHeader
@@ -3200,9 +3368,17 @@ export default function TakeoffWorkspaceAdvancedPage() {
               * This one is for stopping mid-job.
               */}
             <button onClick={saveWork} className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs font-bold text-emerald-300 hover:bg-emerald-500/20">+ Save Work</button>
-            <button
-              onClick={()=>{ try{ setEstimateDepth(depthTab as EstimateDepth); }catch{} window.location.href="/set-scaffold-v2"; }}
-              className="rounded-xl bg-orange-500 px-4 py-2.5 text-xs font-bold text-black hover:bg-orange-400">Scaffold Layout &rarr;</button>
+            <span className="relative">
+              <button
+                onClick={()=>{ try{ setEstimateDepth(depthTab as EstimateDepth); }catch{} window.location.href="/set-scaffold-v2"; }}
+                className="rounded-xl bg-orange-500 px-4 py-2.5 text-xs font-bold text-black hover:bg-orange-400">Scaffold Layout &rarr;</button>
+              {/* Which triangle the cursor is on. One faint line, nothing by the cursor itself. */}
+              {triangleName&&(
+                <span aria-hidden="true" className="pointer-events-none absolute right-0 top-full mt-1.5 whitespace-nowrap text-[9px] tracking-[0.06em] text-zinc-500/70">
+                  {triangleName.replace(/^korban/i, "KORBAN")}
+                </span>
+              )}
+            </span>
           </>
         }
       />
@@ -3250,7 +3426,15 @@ export default function TakeoffWorkspaceAdvancedPage() {
           </button>
           );
         })}
-        <div className="ml-auto flex items-center gap-3 text-[10px]">
+        <div className="ml-auto flex items-center gap-3 self-center pb-2 text-[10px]">
+          {depthTab!=="quick-bid" && !guideHidden && (
+            <div className="flex items-center gap-0.5">
+              <KorbanTriangle label="Korban Walkthrough" color="orange" prompts={walkPrompts}
+                storageKey={`walk:${promptScope}`} idleText="Every step is done." onHover={setTriangleName} />
+              <KorbanTriangle label="Korban Thinks" color="amber" prompts={thinksPrompts}
+                storageKey={`thinks:${promptScope}`} onHover={setTriangleName} sweepDelay={0.7} />
+            </div>
+          )}
           {/*
             * What the scale resolved to, not just what was typed. A storey is
             * a few hundred page units on a normal sheet - if this reads a
@@ -3307,99 +3491,6 @@ export default function TakeoffWorkspaceAdvancedPage() {
       </div>
       )}
 
-      {depthTab!=="quick-bid" && (() => {
-        const anyTraced = floorLevels.some(l=>l.tracePoints.length>=3);
-        const allRefs   = floorLevels.length>0 && floorLevels.every(l=>l.refPoint);
-        const anyGrip   = elevData.some(ed=>ed.areas.some(a=>a.rect&&a.lf>0));
-        const steps: KorbanGuidanceStep[] = [
-          { id:"upload", title:"Load the plans",
-            body:"Drop the PDF in. I'll sort the sheets into their tabs; anything I'm unsure of waits in Sheet index.",
-            // Restored work counts as done even before the sheet finishes
-            // loading, or the walkthrough tells a full takeoff to start over.
-            done: Boolean(viewerUrl) || floorLevels.some(l => l.stored && l.tracePoints.length >= 3) },
-          { id:"scale", title:"Confirm the scale",
-            body:"If the sheet printed one, Confirm it. Otherwise pick two points you know and type the distance.",
-            why:"A printed scale only holds if the PDF is full size.",
-            done: scale.locked },
-          ...(depthTab === "full-bid" ? [
-            { id:"highlight", title:"Swipe every face",
-              body:"Press Highlight, then press, drag, release along each wall. Add a level if the building steps. Heights come after.",
-              why:"A stroke takes everything inside its length - setbacks, pop-outs, the lot.",
-              done: highlights.some(h => h.lf > 0) },
-            { id:"grip", title:"Now the heights",
-              body:"Back at the top of the list. Open an elevation sheet, pick a highlight, then Measure ground to top of wall - it lands in that highlight's box. Or type it.",
-              why:"No height, no run.",
-              done: highlights.some(h => h.lf > 0) && !highlights.some(h => h.lf > 0 && h.heightFt <= 0) },
-          ] : [
-            /* The anchor first. Picking it after the trace means going back
-               over every level you already drew. */
-            { id:"ref", title:"Pick the reference point",
-              body:"Same fixed feature on every level - a column, a grid intersection. It glows when you are close enough to snap.",
-              why:"It's what stacks the floors, so it comes before they are drawn.",
-              done: allRefs },
-            { id:"trace", title:"Trace the outline",
-              body:"Click corner to corner, then Close. Near-square lines snap straight.",
-              why:"Off a roof plan it draws dashed - that is the overhang.",
-              done: anyTraced },
-            { id:"grip", title:"Grip the elevations",
-              body:"On Elevations, set the scale there too, then drag a box over each face.",
-              why:"Height sets frames per leg.",
-              done: anyGrip },
-          ]),
-          { id:"store", title:"Store the work",
-            body: depthTab === "full-bid"
-              ? "Nothing to press. Heights save as you type them."
-              : "Store Overlay on the plan, Store Elevations on the elevations.",
-            done: depthTab === "full-bid" ? elevStored : (overlayStored || elevStored) },
-        ];
-
-        /*
-         * Korban Bid does everything Full Bid does and then draws sections
-         * against the wall. Same walkthrough, one step longer - withholding
-         * the pointer from someone who chose the deeper tier made no sense.
-         */
-        if (depthTab === "korban-bid") {
-          steps.push({
-            id: "section",
-            title: "Draw the sections",
-            body: "Start Section View and trace the wall profile where you need one.",
-            why: "Pins the frame to the wall. Difference between 8% and 3%.",
-            done: sections.some(sec => sec.wallComplete),
-          });
-        }
-        /*
-         * Two voices, dismissed separately.
-         *
-         * They share a row and they had come to share a gate: hiding the
-         * walkthrough took the observations with it, so an estimator who did
-         * not want to be told what to do next also stopped being told what
-         * Korban had noticed. One is instruction, the other is an opinion
-         * about the job, and wanting rid of the first is no reason to lose
-         * the second.
-         */
-        if (guideHidden || (walkthroughHidden && readsItHidden)) return null;
-        return (
-          /*
-           * Wide enough, not as wide as the page.
-           *
-           * At 340px the steps wrapped three and four lines deep and the card
-           * became a column. Letting it take the whole width overshot the
-           * other way, leaving a long empty tail after the words. A fixed
-           * 560px is about one line per step with nothing spare.
-           */
-          <div className="flex flex-wrap items-start gap-3 px-6 pt-3">
-            {!walkthroughHidden && (
-              <KorbanGuidance
-                steps={steps}
-                title={depthTab === "korban-bid" ? "Korban Bid walkthrough" : "Full Bid walkthrough"}
-                className="w-full sm:w-[560px]"
-                onDismiss={() => setWalkthroughHidden(true)}
-              />
-            )}
-            {korbanReadsIt}
-          </div>
-        );
-      })()}
 
       {/*
         * Korban Bid earns the most from advice and had none. What it flags is
@@ -3778,6 +3869,17 @@ export default function TakeoffWorkspaceAdvancedPage() {
                       title={scale.source==="sheet"?"Printed scale, proven against a dimension on the sheet":"Set from a measured dimension"}>checked</span>
                   )}
                 </div>
+                {scaleMismatch&&(
+                  <div className="flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/[0.07] px-2 py-1"
+                    title="This sheet prints a different scale than the one set for this sub section.">
+                    <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-red-300/90">sheet prints {scaleMismatch.label}</span>
+                    <button
+                      onClick={()=>setPageScales(prev=>({ ...prev, [currentPageNo]: { pageUnitsPerFoot: scaleMismatch.printed, label: scaleMismatch.label, source: "sheet", checked: false } }))}
+                      className="rounded border border-red-500/50 bg-red-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-red-200 hover:bg-red-500/25">
+                      USE THIS SHEET&apos;S
+                    </button>
+                  </div>
+                )}
                 {scale.stale&&(
                   <div className="flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/[0.07] px-2 py-1"
                     title="Saved before a correction to printed scales. It measures long.">
@@ -3924,9 +4026,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
               </div>
               <button
                 onClick={()=>setScale({pickingPoint:1,point1:null,point2:null})}
-                className={`shrink-0 rounded-lg border border-yellow-500/40 bg-yellow-500/10 px-3 py-1.5 text-[10px] font-bold text-yellow-300 transition hover:bg-yellow-500/20 ${
-                  currentGuide === "scale" ? "korban-guide-glow" : ""
-                }`}
+                className="shrink-0 rounded-lg border border-yellow-500/40 bg-yellow-500/10 px-3 py-1.5 text-[10px] font-bold text-yellow-300 transition hover:bg-yellow-500/20"
               >
                 Set Scale
               </button>
@@ -4830,12 +4930,17 @@ export default function TakeoffWorkspaceAdvancedPage() {
                     </span>
                   </div>
                   <p className="mb-2 text-[10px] leading-relaxed text-zinc-500">
-                    Pick the same fixed feature on every level - a column, a grid intersection, a corner.
-                    It&apos;s what lines the floors up with each other.
+                    Same fixed feature on every level. It lines the floors up.{" "}
+                    <button onClick={()=>setRefMore(v=>!v)} className="text-zinc-400 underline decoration-zinc-700 underline-offset-2 hover:text-white">
+                      {refMore ? "less" : "more"}
+                    </button>
                   </p>
-                  <p className="mb-2 font-mono text-[8px] uppercase leading-relaxed tracking-[0.08em] text-zinc-600">
-                    Drag a point on the sheet: every outline moves with it<br/>Alt + drag, or Move: the point alone
-                  </p>
+                  {refMore&&(
+                    <div className="mb-2 space-y-1.5 text-[10px] leading-relaxed text-zinc-500">
+                      <p>A column, a grid intersection or a corner works - anything that shows in the same spot on each floor.</p>
+                      <p>Drag a point on the sheet and every outline moves with it. Alt + drag, or Move, shifts the point alone.</p>
+                    </div>
+                  )}
                   <div className="space-y-1">
                     {floorLevels.map(level=>(
                       <div key={level.id} className="flex items-center gap-1.5">
@@ -5352,19 +5457,19 @@ export default function TakeoffWorkspaceAdvancedPage() {
                     </div>
                   );
                 })() : (
-                <div className="flex gap-1 flex-wrap">
-                  {/* Compass faces: courtyards, and the tiers that do not swipe. */}
+                <div className="grid grid-cols-4 gap-1">
+                  {/* Compass faces: courtyards, and the tiers that do not swipe. All four on one line. */}
                   {ELEVATION_DIRS.map(dir=>{
                     // A face counts as "in use" once something's gripped on
                     // it - courtyards often have an open side that never is.
                     const face=activeFaces.find(f=>f.direction===dir);
-                    const used=face?.areas.some(a=>a.rect&&a.lf>0);
+                    const used=face?.areas.some(areaMeasured);
                     const stroke=highlights.find(h=>h.label===dir);
                     return (
-                    <button key={dir} onClick={()=>{setSelectedElev(dir);setSelectedArea(1);setGripMode(false);}}
+                    <button key={dir} onClick={()=>{setSelectedElev(dir);setSelectedArea(1);setGripMode(false);setDupOpen(false);}}
                       className={stroke
                         ? `flex w-full items-center justify-between rounded px-2 py-1 text-left text-[10px] transition ${selectedElev===dir?"bg-zinc-900 text-zinc-200":"text-zinc-500 hover:text-zinc-300"}`
-                        : `rounded-lg px-2.5 py-1 text-[10px] font-bold border transition ${selectedElev===dir?"border-orange-500 bg-orange-500 text-black":used?"border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-orange-500/40":"border-zinc-800 bg-zinc-900 text-zinc-600 hover:border-orange-500/40"}`}>
+                        : `min-w-0 truncate rounded-lg px-1 py-1 text-center text-[9px] font-bold border transition ${selectedElev===dir?"border-orange-500 bg-orange-500 text-black":used?"border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-orange-500/40":"border-zinc-800 bg-zinc-900 text-zinc-600 hover:border-orange-500/40"}`}>
                       {stroke
                         ? <><span className="font-mono uppercase tracking-[0.08em]">{dir}</span><span className={`font-mono ${stroke.lf>0?"text-yellow-300":"text-zinc-600"}`}>{stroke.lf>0?`${stroke.lf}'`:"\u2014"}</span></>
                         : <>{dir}{used&&selectedElev!==dir?" \u00b7":""}</>}
@@ -5374,24 +5479,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
                 </div>
                 )}
 
-                {/* Duplicate toggles - North to South, East to West */}
-                {activeZone==="building"&&!usingHighlights&&selectedElev==="North"&&(
-                  <div className="flex items-center gap-2">
-                    <button onClick={()=>{duplicateElevation("North","South");setDupSouth(true);}}
-                      className={`rounded-lg border px-2.5 py-1 text-[9px] font-bold transition ${dupSouth?"border-orange-500/40 bg-orange-500/10 text-orange-300":"border-zinc-800 text-zinc-600 hover:border-zinc-600"}`}>
-                      {dupSouth?"Copied to South - click to re-copy":"Duplicate to South"}
-                    </button>
-                  </div>
-                )}
-                {activeZone==="building"&&selectedElev==="East"&&(
-                  <div className="flex items-center gap-2">
-                    <button onClick={()=>{duplicateElevation("East","West");setDupWest(true);}}
-                      className={`rounded-lg border px-2.5 py-1 text-[9px] font-bold transition ${dupWest?"border-orange-500/40 bg-orange-500/10 text-orange-300":"border-zinc-800 text-zinc-600 hover:border-zinc-600"}`}>
-                      {dupWest?"Copied to West - click to re-copy":"Duplicate to West"}
-                    </button>
-                  </div>
-                )}
-
+                {/* Boolean(), so the old Full Bid tiles kept below still read as written. */}
+                {Boolean(usingHighlights) ? (<>
                 {/* What the grip is about to land on, said plainly. */}
                 <p className="text-[9px] text-zinc-500 uppercase tracking-wider">
                   {usingHighlights
@@ -5421,11 +5510,11 @@ export default function TakeoffWorkspaceAdvancedPage() {
                     ? currentElevData.areas.slice(0,1)
                     : currentElevData.areas;
                   const extras = areas.slice(1);
-                  const extrasInUse = extras.some(a=>(a.rect&&a.lf>0) || selectedArea===a.areaIndex);
+                  const extrasInUse = extras.some(a=>areaMeasured(a) || selectedArea===a.areaIndex);
                   if (extras.length === 0 || extrasInUse || showExtraAreas) return areas;
                   return areas.slice(0,1);
                 })().map((area,aIdx)=>{
-                  const hasData=area.rect&&area.lf>0;
+                  const hasData=areaMeasured(area);
                   const isSelected=selectedArea===area.areaIndex;
                   return (
                     <div key={area.id} onClick={()=>setSelectedArea(area.areaIndex)}
@@ -5540,7 +5629,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                 {/* The rest of the coverage areas, one line until asked for. */}
                 {depthTab!=="full-bid"&&!showExtraAreas&&
                  currentElevData.areas.length>1&&
-                 !currentElevData.areas.slice(1).some(a=>(a.rect&&a.lf>0)||selectedArea===a.areaIndex)&&(
+                 !currentElevData.areas.slice(1).some(a=>areaMeasured(a)||selectedArea===a.areaIndex)&&(
                   <button
                     onClick={()=>setShowExtraAreas(true)}
                     className="w-full rounded-lg border border-dashed border-zinc-800 py-1.5 font-mono text-[9px] uppercase tracking-[0.1em] text-zinc-600 transition hover:border-orange-500/40 hover:text-orange-300">
@@ -5564,6 +5653,219 @@ export default function TakeoffWorkspaceAdvancedPage() {
                 </p>
                 )}
 
+                </>) : (() => {
+                  /*
+                   * One face, one tile.
+                   *
+                   * This was three coverage areas stacked down the panel, each
+                   * with its own level range, on every face - for a building
+                   * where most faces are a single height. The face now asks
+                   * for that height, typed or gripped, and nothing more. A
+                   * face that steps switches to Mult. heights and gets its
+                   * areas back, one at a time as they are asked for.
+                   */
+                  const faceKey = `${activeZone}:${selectedElev}`;
+                  const areas = currentElevData.areas;
+                  const first = areas[0];
+                  const extrasMeasured = areas.slice(1).some(areaMeasured);
+                  const multi = extrasMeasured || (multiHeights[faceKey] ?? false);
+                  const complete = areas.some(areaMeasured);
+                  const setArea = (areaIndex: number, patch: Partial<ElevGripArea>) => {
+                    updateActiveFaces(prev=>prev.map(ed=>ed.direction===selectedElev
+                      ? { ...ed, areas: ed.areas.map(a=>a.areaIndex===areaIndex ? { ...a, ...patch } : a) } : ed));
+                    /* A height changed after storing is not stored yet. */
+                    if (!("stored" in patch) || patch.stored === false) setElevStored(false);
+                  };
+                  const clearArea = (areaIndex: number) =>
+                    setArea(areaIndex, { rect:null, lf:0, heightFt:0, frameTall:0, legs:0, bayCount:0, stored:false, manual:false });
+                  const typeHeight = (areaIndex: number, key: string, text: string, lf: number) => {
+                    setElevDrafts(prev=>({ ...prev, [key]: text }));
+                    if (text.trim()==="") { clearArea(areaIndex); return; }
+                    const ft = parseFeetInches(text);
+                    if (!Number.isFinite(ft) || !(ft > 0)) return;
+                    /* Same frame engine as a grip, so a typed height and a gripped one agree. */
+                    const calc = calcGripArea(lf, ft, 1);
+                    /* No length was gripped, so there are no bays or legs to claim - only the height. */
+                    /* Kept to the inch as typed; a tenth of a foot would turn 32'-9" into 32'-10". */
+                    setArea(areaIndex, { ...calc, heightFt: Math.round(ft * 12) / 12, ...(lf > 0 ? {} : { legs: 0, bayCount: 0 }), manual: true, stored: false });
+                  };
+                  const heightBox = (area: ElevGripArea) => {
+                    const key = `${faceKey}:${area.areaIndex}`;
+                    return (
+                      <input
+                        value={elevDrafts[key] ?? (area.heightFt>0 ? feetInches(area.heightFt) : "")}
+                        onChange={e=>typeHeight(area.areaIndex, key, e.target.value, area.lf)}
+                        onBlur={()=>setElevDrafts(prev=>{ const next={...prev}; delete next[key]; return next; })}
+                        onClick={e=>e.stopPropagation()}
+                        placeholder={"e.g. 32'-6\""}
+                        aria-label={`${selectedElev} height`}
+                        className="w-full rounded-lg border border-zinc-700 bg-black px-2 py-1.5 font-mono text-[11px] font-bold text-orange-300 outline-none placeholder:font-normal placeholder:text-zinc-700 focus:border-orange-500/60"/>
+                    );
+                  };
+                  const gripButtons = (area: ElevGripArea) => {
+                    const on = selectedArea===area.areaIndex;
+                    return (
+                      <div className="flex gap-1" onClick={e=>e.stopPropagation()}>
+                        <button onClick={()=>{setSelectedArea(area.areaIndex);setGripMode(true);}}
+                          title="Drag a box on the sheet, ground to top of wall"
+                          className={`flex-1 rounded-lg border px-1.5 py-1.5 text-[9px] font-bold transition ${on&&gripMode?"border-orange-500 bg-orange-500/20 text-orange-300":"border-zinc-700 text-zinc-400 hover:border-orange-500/40"}`}>
+                          Start
+                        </button>
+                        <button onClick={()=>setGripMode(false)} disabled={!gripMode||!on}
+                          className="flex-1 rounded-lg border border-zinc-700 px-1.5 py-1.5 text-[9px] font-bold text-zinc-400 hover:border-zinc-500 disabled:opacity-30">
+                          Close
+                        </button>
+                        <button onClick={()=>setArea(area.areaIndex,{stored:true})} disabled={!areaMeasured(area)}
+                          className={`flex-1 rounded-lg border px-1.5 py-1.5 text-[9px] font-bold transition ${area.stored?"border-emerald-500/40 text-emerald-300":"border-zinc-700 text-zinc-400 hover:border-orange-500/40"} disabled:opacity-30`}>
+                          {area.stored?"Stored":"Store"}
+                        </button>
+                      </div>
+                    );
+                  };
+                  const lastUsed = areas.reduce((n,a,i)=>areaMeasured(a)?i+1:n, 1);
+                  const shown = Math.min(areas.length, Math.max(lastUsed, areasShown[faceKey] ?? 1));
+                  const others = ELEVATION_DIRS.filter(dir=>dir!==selectedElev);
+                  return (
+                    <div className={`rounded-xl border p-3 ${complete?"border-orange-500/40 bg-orange-500/5":"border-zinc-700 bg-zinc-900/60"}`}>
+                      <p className="mb-2 text-[11px] font-bold text-white">{selectedElev} Elevation</p>
+
+                      <div className="mb-2 grid grid-cols-2 gap-1">
+                        <button
+                          onClick={()=>{ if(!extrasMeasured){ setMultiHeights(prev=>({ ...prev, [faceKey]: false })); setSelectedArea(first.areaIndex); } }}
+                          title={extrasMeasured ? "Clear the extra areas to go back to one height" : undefined}
+                          className={`rounded-lg border px-2 py-1.5 text-[10px] font-bold transition ${!multi?"border-orange-500 bg-orange-500 text-black":"border-zinc-700 text-zinc-400 hover:border-orange-500/40"} ${extrasMeasured?"cursor-not-allowed opacity-40":""}`}>
+                          One height
+                        </button>
+                        <button
+                          onClick={()=>setMultiHeights(prev=>({ ...prev, [faceKey]: true }))}
+                          className={`rounded-lg border px-2 py-1.5 text-[10px] font-bold transition ${multi?"border-orange-500 bg-orange-500 text-black":"border-zinc-700 text-zinc-400 hover:border-orange-500/40"}`}>
+                          Mult. heights
+                        </button>
+                      </div>
+
+                      {!multi ? (
+                        <div className="space-y-2">
+                          {heightBox(first)}
+                          {areaMeasured(first)&&(
+                            <p className="font-mono text-[9px] text-zinc-500">
+                              {first.frameTall} frame{first.frameTall===1?"":"s"} per leg{first.lf>0?` \u00b7 ${feetInches(first.lf)} gripped`:""}
+                            </p>
+                          )}
+                          {gripButtons(first)}
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {areas.slice(0, shown).map(area=>{
+                            const has = areaMeasured(area);
+                            const on = selectedArea===area.areaIndex;
+                            const ranged = Boolean(area.fromLevelId || area.toLevelId) || rangeOpen[area.id];
+                            return (
+                              <div key={area.id} onClick={()=>setSelectedArea(area.areaIndex)}
+                                className={`cursor-pointer rounded-lg border p-2 transition ${on?"border-zinc-500 bg-black":"border-zinc-800 bg-black/60 hover:border-zinc-700"}`}>
+                                <div className="mb-1.5 flex items-center justify-between">
+                                  <span className={`text-[10px] font-bold ${on?"text-orange-300":"text-zinc-400"}`}>Area {area.areaIndex}</span>
+                                  {has&&(
+                                    <button onClick={e=>{e.stopPropagation();clearArea(area.areaIndex);}}
+                                      className="text-[9px] text-zinc-600 hover:text-red-400" aria-label={`Clear area ${area.areaIndex}`}>clear</button>
+                                  )}
+                                </div>
+                                <div className="mb-1.5">{heightBox(area)}</div>
+                                {has&&(
+                                  <p className="mb-1.5 font-mono text-[9px] text-zinc-500">
+                                    {area.frameTall} frame{area.frameTall===1?"":"s"} per leg{area.lf>0?` \u00b7 ${feetInches(area.lf)} \u00b7 ${area.bayCount} bays \u00b7 ${area.legs} legs`:""}
+                                  </p>
+                                )}
+                                {!ranged ? (
+                                  <button onClick={e=>{e.stopPropagation();setRangeOpen(prev=>({ ...prev, [area.id]: true }));}}
+                                    className="mb-1.5 block text-[9px] text-zinc-600 underline decoration-zinc-800 underline-offset-2 hover:text-zinc-300">
+                                    add level range (optional)
+                                  </button>
+                                ) : (
+                                  <div onClick={e=>e.stopPropagation()} className="mb-1.5">
+                                    <div className="flex items-center gap-1">
+                                      <select value={area.fromLevelId ?? ""} aria-label="From level"
+                                        onChange={e=>setArea(area.areaIndex,{ fromLevelId: e.target.value||null })}
+                                        className="min-w-0 flex-1 rounded border border-zinc-800 bg-black px-1 py-1 font-mono text-[8px] text-orange-300 outline-none focus:border-orange-500/50">
+                                        <option value="">From...</option>
+                                        {floorLevels.map(l=><option key={l.id} value={l.id}>{l.levelName}</option>)}
+                                      </select>
+                                      <span className="text-[8px] text-zinc-600">&rarr;</span>
+                                      <select value={area.toLevelId ?? ""} aria-label="To level"
+                                        onChange={e=>setArea(area.areaIndex,{ toLevelId: e.target.value||null })}
+                                        className="min-w-0 flex-1 rounded border border-zinc-800 bg-black px-1 py-1 font-mono text-[8px] text-orange-300 outline-none focus:border-orange-500/50">
+                                        <option value="">To...</option>
+                                        {floorLevels.map(l=><option key={l.id} value={l.id}>{l.levelName}</option>)}
+                                      </select>
+                                    </div>
+                                    {(() => {
+                                      if (!area.fromLevelId) return null;
+                                      const base = deriveRunBaseFt(area, areas);
+                                      if (base === null) return (
+                                        <p className="mt-1 text-[8px] leading-tight text-yellow-500">A level below this isn&apos;t measured - base height unknown.</p>
+                                      );
+                                      return (
+                                        <p className="mt-1 font-mono text-[8px] text-emerald-400">
+                                          Starts at {Math.floor(base)}&apos;-{Math.round((base % 1) * 12)}&quot; {base === 0 ? "(grade)" : "above grade"}
+                                        </p>
+                                      );
+                                    })()}
+                                  </div>
+                                )}
+                                {gripButtons(area)}
+                              </div>
+                            );
+                          })}
+                          <button
+                            onClick={()=>{
+                              const next = shown + 1;
+                              if (next > areas.length) {
+                                updateActiveFaces(prev=>prev.map(ed=>ed.direction===selectedElev
+                                  ? { ...ed, areas: [...ed.areas, newElevArea(ed.areas.length+1, selectedElev)] } : ed));
+                              }
+                              setAreasShown(prev=>({ ...prev, [faceKey]: next }));
+                              setSelectedArea(next);
+                            }}
+                            className="w-full rounded-lg border border-dashed border-zinc-700 py-1.5 text-[10px] text-zinc-500 transition hover:border-zinc-500 hover:text-zinc-300">
+                            + Add area
+                          </button>
+                        </div>
+                      )}
+
+                      {/*
+                        * Duplicate: once this face is measured, copy it to any of
+                        * the other three. One faint line, the size of the note
+                        * under the height. Click it and the other faces appear
+                        * beside it, just as faint; click a face and it is copied
+                        * then and there, and its name turns orange.
+                        */}
+                      {complete&&activeZone==="building"&&depthTab==="korban-bid"&&(
+                        <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[9px]">
+                          <button onClick={()=>setDupOpen(v=>!v)} aria-expanded={dupOpen}
+                            className={`transition hover:text-zinc-200 ${dupOpen?"text-zinc-300":"text-zinc-500"}`}>
+                            Duplicate
+                          </button>
+                          {dupOpen&&others.map(dir=>{
+                            const done = (dupDone[faceKey] ?? []).includes(dir);
+                            return (
+                              <button key={dir}
+                                onClick={()=>{
+                                  duplicateElevation(selectedElev, dir);
+                                  setMultiHeights(prev=>({ ...prev, [`${activeZone}:${dir}`]: multi }));
+                                  setAreasShown(prev=>({ ...prev, [`${activeZone}:${dir}`]: shown }));
+                                  setDupDone(prev=>({ ...prev, [faceKey]: Array.from(new Set([...(prev[faceKey] ?? []), dir])) }));
+                                }}
+                                title={done ? `Copied to ${dir}` : `Copy this elevation to ${dir}`}
+                                className={`transition ${done?"text-orange-400":"text-zinc-600 hover:text-zinc-300"}`}>
+                                {dir}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {/* Summary */}
                 <div className="rounded-xl border border-zinc-800 bg-black p-3">
                   {/*
@@ -5578,7 +5880,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                   {(usingHighlights ? highlights.filter(h=>h.lf>0).map(h=>h.label) : ELEVATION_DIRS).map(dir=>{
                     const ed=activeFaces.find(e=>e.direction===dir);
                     const stroke=highlights.find(h=>h.label===dir);
-                    const filled=ed?.areas.filter(a=>a.rect&&a.lf>0)??[];
+                    const filled=ed?.areas.filter(areaMeasured)??[];
                     const totalLF=stroke ? stroke.lf : filled.reduce((s,a)=>s+a.lf,0);
                     const totalLegs=filled.reduce((s,a)=>s+a.legs,0);
                     const avgFT=filled.length?Math.round(filled.reduce((s,a)=>s+a.frameTall,0)/filled.length):0;
@@ -5588,14 +5890,14 @@ export default function TakeoffWorkspaceAdvancedPage() {
                           <span className="text-zinc-500 font-bold">{dir}</span>
                           <span className={`font-mono ${totalLF>0?"text-orange-300":"text-zinc-700"}`}>{totalLF>0?`${totalLF.toFixed(0)}LF`:"-"}</span>
                         </div>
-                        {filled.length>0&&<p className="text-[8px] text-zinc-600">{totalLegs} legs &middot; {avgFT} frames per leg</p>}
+                        {filled.length>0&&<p className="text-[8px] text-zinc-600">{totalLegs>0?`${totalLegs} legs \u00b7 `:""}{avgFT} frames per leg</p>}
                       </div>
                     );
                   })}
                 </div>
               </div>
               <div className="p-4 border-t border-zinc-900">
-                <button data-guide="store" onClick={()=>storeElevations()} className={`w-full rounded-xl px-4 py-2.5 text-xs font-bold transition ${elevStored?"bg-emerald-500 text-black":"bg-orange-500 text-black hover:bg-orange-400"} ${currentGuide==="store"&&!elevStored?"korban-guide-glow":""}`}>{elevStored?"Stored":"Store Elevations"}</button>
+                <button data-guide="store" onClick={()=>storeElevations()} className={`w-full rounded-xl px-4 py-2.5 text-xs font-bold transition ${elevStored?"bg-emerald-500 text-black":"bg-orange-500 text-black hover:bg-orange-400"} ${currentGuide==="store"&&!elevStored?"korban-guide-glow":""}`}>{elevStored?"All elevations stored":"Store all elevations"}</button>
 
                 {/*
                   * Where the takeoff ends depends on the tier. Korban Bid can
@@ -5607,13 +5909,11 @@ export default function TakeoffWorkspaceAdvancedPage() {
                   <div className="mt-2">
                     <button
                       onClick={()=>{ if(!elevStored) storeElevations(); window.location.href="/set-scaffold-v2#section"; }}
-                      className={`w-full rounded-xl border border-zinc-800 bg-zinc-950 px-4 py-2 text-[11px] font-semibold text-zinc-500 transition hover:border-zinc-600 hover:text-zinc-300 ${currentGuide==="section"?"korban-guide-glow":""}`}
+                      className={`w-full rounded-xl border border-zinc-700 bg-zinc-950 px-4 py-1.5 text-zinc-300 transition hover:border-zinc-500 hover:text-white ${currentGuide==="section"?"korban-guide-glow":""}`}
                     >
-                      Start Section View
+                      <span className="block text-[11px] font-semibold leading-tight">Start section view</span>
+                      <span className="block text-[8.5px] leading-tight text-zinc-500">(optional)</span>
                     </button>
-                    <p className="mt-1 text-center text-[9.5px] uppercase tracking-[0.14em] text-zinc-700">
-                      optional
-                    </p>
                   </div>
                 )}
 
@@ -5631,9 +5931,10 @@ export default function TakeoffWorkspaceAdvancedPage() {
                     try{ setEstimateDepth(depthTab as EstimateDepth); }catch{}
                     window.location.href="/set-scaffold-v2";
                   }}
-                  className="mt-2 w-full rounded-xl bg-orange-500 px-4 py-2.5 text-xs font-bold text-black transition hover:bg-orange-400"
+                  /* Not orange: orange stores work on this page. This one leaves it for the next phase. */
+                  className="mt-2 w-full rounded-xl bg-zinc-100 px-4 py-2.5 text-xs font-bold text-black transition hover:bg-white"
                 >
-                  Complete Takeoff &rarr;
+                  Complete takeoff &rarr;
                 </button>
               </div>
             </div>
