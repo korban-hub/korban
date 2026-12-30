@@ -423,6 +423,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
   const [checkFail,      setCheckFail]      = useState<{ reads: number; says: number } | null>(null);
   /** One height typed once, for every face. */
   const [heightForAll,   setHeightForAll]   = useState("");
+  /* The swipe whose height is being applied to every swipe, while its "apply to all" is ticked. */
+  const [applyAllFrom, setApplyAllFrom] = useState<string | null>(null);
   /** Advice you cannot close is nagging. Both panels dismiss independently. */
   const [walkthroughHidden, setWalkthroughHidden] = useState(false);
   /* Cleared prompts are remembered per job, so a new job starts with both triangles fresh. */
@@ -458,7 +460,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
 
   // Floor
   const [floorLevels,  setFloorLevels]  = useState<FloorLevel[]>([
-    { id:"main", levelName:"Level 1", isKeyFloor:true, linealFeet:0, color:"#f97316", tracePoints:[], traceClosed:false, traceMode:false, stored:false, refPoint:null, portions:[] },
+    { id:"main", levelName:"Level", isKeyFloor:true, linealFeet:0, color:"#f97316", tracePoints:[], traceClosed:false, traceMode:false, stored:false, refPoint:null, portions:[] },
   ]);
   const [activeLevel,  setActiveLevel]  = useState("main");
   const [refPickLevelId, setRefPickLevelId] = useState<string|null>(null);
@@ -468,6 +470,14 @@ export default function TakeoffWorkspaceAdvancedPage() {
    * `part` is the portion's index, or -1 for the outline being worked.
    * `linking` is the second half of the question: which letter it meets.
    */
+  /* The first reference point picked is given to every level that has none, while this is ticked. */
+  const [refApplyAll, setRefApplyAll] = useState(false);
+  const refSource = floorLevels.find(l=>l.refPoint) ?? null;
+  const refOwed = floorLevels.filter(l=>!l.refPoint).length;
+  useEffect(() => {
+    if (!refApplyAll || !refSource || refOwed === 0) return;
+    setFloorLevels(prev=>prev.map(l=>l.refPoint ? l : { ...l, refPoint: { ...refSource.refPoint! }, refPage: refSource.refPage }));
+  }, [refApplyAll, refSource, refOwed]);
   /**
    * Levels taken off the sheet.
    *
@@ -2056,7 +2066,10 @@ export default function TakeoffWorkspaceAdvancedPage() {
     const floorPuf = tabScales.floor.pageUnitsPerFoot;
     return levels.flatMap((level, i) => {
       const base = {
-        isKeyFloor: level.isKeyFloor, overlayType: "Level", level: level.levelName,
+        /* A level left unnamed is written down by its place in the list, so
+           two of them are never mistaken for one further along. */
+        isKeyFloor: level.isKeyFloor, overlayType: "Level",
+        level: level.levelName.trim().toLowerCase() === "level" || !level.levelName.trim() ? `Level ${i + 1}` : level.levelName,
         color: level.color, pageNumber: currentPageNo,
         fromRoofPlan: Boolean(level.fromRoofPlan), refPoint: level.refPoint,
       };
@@ -2851,7 +2864,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
     } catch { /* nothing stored to clear */ }
 
     setFloorLevels([{
-      id: "lvl-1", levelName: "Level 1", isKeyFloor: true, linealFeet: 0,
+      id: "lvl-1", levelName: "Level", isKeyFloor: true, linealFeet: 0,
       color: LEVEL_COLORS[0], tracePoints: [], traceClosed: false,
       traceMode: false, stored: false, refPoint: null, portions: [],
     }]);
@@ -4640,27 +4653,6 @@ export default function TakeoffWorkspaceAdvancedPage() {
                       * Shown only once nothing is owed - it is a door, not a
                       * nag.
                       */}
-                    {/*
-                      * One height, every face.
-                      *
-                      * Most buildings are one height most of the way round.
-                      * Typed once and applied, with each box still there to
-                      * change the faces that differ.
-                      */}
-                    <div className="flex items-center gap-1">
-                      <input
-                        value={heightForAll}
-                        onChange={e=>setHeightForAll(e.target.value)}
-                        onKeyDown={e=>{ if(e.key==="Enter") applyHeightToAll(); }}
-                        placeholder="HEIGHT FOR ALL"
-                        className="min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-950 px-1.5 py-1 font-mono text-[10px] text-zinc-200 outline-none placeholder:text-zinc-700 focus:border-orange-500/50"/>
-                      <button
-                        onClick={applyHeightToAll}
-                        disabled={!(parseFeetInches(heightForAll) > 0)}
-                        className="rounded border border-zinc-700 px-2 py-1 font-mono text-[9px] font-bold uppercase tracking-[0.08em] text-zinc-300 transition hover:border-orange-500/50 hover:text-orange-300 disabled:opacity-30">
-                        Apply to all
-                      </button>
-                    </div>
                     {owed===0&&(
                       <a
                         href="/set-scaffold-v2"
@@ -4831,26 +4823,54 @@ export default function TakeoffWorkspaceAdvancedPage() {
                       * Takes feet and inches as they are written - 47, 47'6",
                       * 47'-6" all land the same.
                       */}
-                    {h.lf>0&&highlightsComplete&&(
-                      <div className="mt-1 flex items-center gap-1">
-                        <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-zinc-600">Ht</span>
-                        <input
-                          value={heightDrafts[h.id] ?? (h.heightFt>0 ? String(h.heightFt) : "")}
-                          onChange={e=>{
-                            const typed=e.target.value;
-                            setHeightDrafts(prev=>({ ...prev, [h.id]: typed }));
-                            const ft=parseFeetInches(typed);
-                            setHighlights(prev=>prev.map(row=>row.id===h.id
-                              ? { ...row, heightFt: Number.isFinite(ft)&&ft>0 ? ft : 0 }
-                              : row));
-                          }}
-                          onClick={e=>e.stopPropagation()}
-                          placeholder="47'-6&quot;"
-                          className={`w-full rounded border bg-zinc-950 px-1.5 py-1 font-mono text-[10px] outline-none placeholder:text-zinc-700 ${
-                            h.heightFt>0
-                              ? "border-zinc-800 text-emerald-300 focus:border-emerald-500/50"
-                              : "border-amber-500/40 text-amber-200 focus:border-amber-400"} ${
-                            heightsPulse&&h.heightFt<=0 ? "korban-guide-glow" : ""}`}/>
+                    {h.lf>0&&!h.matchLetter&&(
+                      <div className="mt-1" onClick={e=>e.stopPropagation()}>
+                        <div className="flex items-center gap-1">
+                          <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-zinc-600">Ht</span>
+                          <input
+                            value={heightDrafts[h.id] ?? (h.heightFt>0 ? feetInches(h.heightFt) : "")}
+                            onChange={e=>{
+                              const typed=e.target.value;
+                              const ft=parseFeetInches(typed);
+                              const height=Number.isFinite(ft)&&ft>0 ? Math.round(ft*12)/12 : 0;
+                              /* With "apply to all" ticked on this swipe, its height is every swipe's. */
+                              const all=applyAllFrom===h.id;
+                              setHeightDrafts(prev=>all ? { [h.id]: typed } : { ...prev, [h.id]: typed });
+                              setHighlights(prev=>prev.map(row=>row.id===h.id || (all&&row.lf>0&&!row.matchLetter)
+                                ? { ...row, heightFt: height }
+                                : row));
+                            }}
+                            onBlur={()=>setHeightDrafts(prev=>{ const next={...prev}; delete next[h.id]; return next; })}
+                            placeholder={"47'-6\""}
+                            aria-label={`${strokeDisplayName(h)} height`}
+                            className={`w-full rounded border bg-zinc-950 px-1.5 py-1 font-mono text-[10px] outline-none placeholder:text-zinc-700 ${
+                              h.heightFt>0
+                                ? "border-zinc-800 text-emerald-300 focus:border-emerald-500/50"
+                                : "border-amber-500/40 text-amber-200 focus:border-amber-400"} ${
+                              heightsPulse&&h.heightFt<=0 ? "korban-guide-glow" : ""}`}/>
+                        </div>
+                        {/*
+                          * Apply to all, under the box it applies from.
+                          *
+                          * This was a second control above the list that only
+                          * appeared after the swiping was called finished. It
+                          * belongs with the height it copies: tick it and this
+                          * swipe's height goes on every swipe, and keeps going
+                          * on as it is typed, until it is unticked.
+                          */}
+                        <label className="mt-0.5 flex cursor-pointer items-center gap-1 pl-[18px] font-mono text-[8px] text-zinc-600 hover:text-zinc-300">
+                          <input type="checkbox" checked={applyAllFrom===h.id}
+                            onChange={e=>{
+                              if (!e.target.checked) { setApplyAllFrom(null); return; }
+                              setApplyAllFrom(h.id);
+                              if (h.heightFt>0) {
+                                setHeightDrafts({});
+                                setHighlights(prev=>prev.map(row=>row.lf>0&&!row.matchLetter ? { ...row, heightFt: h.heightFt } : row));
+                              }
+                            }}
+                            className="h-2.5 w-2.5 cursor-pointer accent-orange-500"/>
+                          apply to all
+                        </label>
                       </div>
                     )}
                     {/* Somewhere to say which face this is, in the estimator's
@@ -4900,10 +4920,9 @@ export default function TakeoffWorkspaceAdvancedPage() {
                       highlightsTopRef.current?.scrollIntoView({ behavior:"smooth", block:"start" });
                     }}
                     className={`mt-2 w-full rounded-lg bg-orange-500 px-3 py-2 text-black transition hover:bg-orange-400 ${currentGuide==="store"?"korban-guide-glow":""}`}>
+                    {/* Nothing follows in brackets: there is no second pass to
+                        grip elevations any more. Heights are typed on each swipe. */}
                     <span className="block text-[11px] font-bold">Complete Overlay</span>
-                    <span className="block font-mono text-[9px] uppercase tracking-[0.1em] text-black/90">
-                      (grip elevations next)
-                    </span>
                   </button>
                 )}
               </div>
@@ -4943,7 +4962,8 @@ export default function TakeoffWorkspaceAdvancedPage() {
                   )}
                   <div className="space-y-1">
                     {floorLevels.map(level=>(
-                      <div key={level.id} className="flex items-center gap-1.5">
+                      <div key={level.id}>
+                      <div className="flex items-center gap-1.5">
                         <span className="h-2 w-2 flex-shrink-0 rounded-full" style={{background:level.color}} />
                         <span className="min-w-0 flex-1 truncate text-[10px] text-zinc-400">{level.levelName}</span>
                         <span className={`text-[8px] font-mono ${level.refPoint?"text-yellow-400":"text-zinc-700"}`}>
@@ -4957,6 +4977,25 @@ export default function TakeoffWorkspaceAdvancedPage() {
                           <button onClick={()=>setFloorLevels(prev=>prev.map(l=>l.id===level.id?{...l,refPoint:null}:l))}
                             className="text-[9px] text-zinc-700 hover:text-red-400">&times;</button>
                         )}
+                      </div>
+                      {/*
+                        * Apply to all, directly under the first level that has
+                        * its point.
+                        *
+                        * Levels traced on the same sheet share the same fixed
+                        * feature at the same spot, so picking it again on each
+                        * one is the same click made over and over. Ticked here,
+                        * this level's point is every level's - the ones already
+                        * listed and any drawn afterwards - without the user
+                        * setting it again.
+                        */}
+                      {refSource?.id===level.id&&(
+                        <label className="mb-0.5 mt-0.5 flex cursor-pointer items-center gap-1 pl-3.5 font-mono text-[8px] text-zinc-600 hover:text-zinc-300">
+                          <input type="checkbox" checked={refApplyAll} onChange={e=>setRefApplyAll(e.target.checked)}
+                            className="h-2.5 w-2.5 cursor-pointer accent-orange-500"/>
+                          apply to all
+                        </label>
+                      )}
                       </div>
                     ))}
                   </div>
@@ -4993,9 +5032,14 @@ export default function TakeoffWorkspaceAdvancedPage() {
                             ))}
                           </div>
                         )}
-                        <input value={level.levelName} onClick={e=>e.stopPropagation()}
-                          onChange={e=>setFloorLevels(prev=>prev.map((l,j)=>j===i?{...l,levelName:e.target.value}:l))}
-                          className="flex-1 min-w-0 bg-transparent text-[10px] font-bold text-zinc-200 outline-none border-b border-zinc-700 pb-0.5"/>
+                        {/* Just the word, and a box for whatever this one is called:
+                            a number, "Roof", "Podium". Nothing is filled in ahead of time. */}
+                        <span className="flex-shrink-0 text-[10px] font-bold text-zinc-200">Level</span>
+                        <input value={level.levelName.replace(/^level\s*/i, "")} onClick={e=>e.stopPropagation()}
+                          onChange={e=>setFloorLevels(prev=>prev.map((l,j)=>j===i?{...l,levelName:e.target.value ? `Level ${e.target.value}` : "Level"}:l))}
+                          placeholder="name or number"
+                          aria-label="Level name or number"
+                          className="flex-1 min-w-0 bg-transparent text-[10px] font-bold text-zinc-200 outline-none border-b border-zinc-700 pb-0.5 placeholder:font-normal placeholder:text-zinc-700"/>
                         {(level.tracePoints.length>0||level.portions.length>0)&&(
                           <button
                             onClick={e=>{e.stopPropagation();setMatchAsk(null);setHiddenLevels(prev=>prev.includes(level.id)?prev.filter(id=>id!==level.id):[...prev,level.id]);}}
@@ -5161,7 +5205,7 @@ export default function TakeoffWorkspaceAdvancedPage() {
                 })}
 
                 {depthTab!=="full-bid"&&(
-                <button onClick={()=>setFloorLevels(prev=>[...prev,{id:`lvl-${Date.now()}`,levelName:`Level ${prev.length+1}`,isKeyFloor:false,linealFeet:0,color:LEVEL_COLORS[prev.length%LEVEL_COLORS.length],tracePoints:[],traceClosed:false,traceMode:false,stored:false,refPoint:null,portions:[]}])}
+                <button onClick={()=>setFloorLevels(prev=>[...prev,{id:`lvl-${Date.now()}`,levelName:"Level",isKeyFloor:false,linealFeet:0,color:LEVEL_COLORS[prev.length%LEVEL_COLORS.length],tracePoints:[],traceClosed:false,traceMode:false,stored:false,refPoint:null,portions:[]}])}
                   className="w-full rounded-xl border border-dashed border-zinc-800 py-2 text-[10px] text-zinc-600 hover:border-zinc-600 hover:text-zinc-400 transition">
                   + Add Level
                 </button>
